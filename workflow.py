@@ -761,7 +761,7 @@ def main():
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
     configure = sub.add_parser("configure", help="Trust a public repository and select its worker")
-    configure.add_argument("--policy", action="store_true", help="Approve a reusable edit scope and verifier")
+    configure.add_argument("--policy", action="store_true", help=argparse.SUPPRESS)
     configure.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)

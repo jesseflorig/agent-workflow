@@ -62,9 +62,13 @@ def snapshot(w, data, publication, number):
         sha = (pr["mergeCommit"] or {}).get("oid", "")
         if not re.fullmatch("[a-f0-9]{40}", sha):
             raise w.Halt("Missing merge commit")
-        content = assignment.read_file(w, data["repo"], sha, assignment.filename(data))
-        if hashlib.sha256(content).hexdigest() != data["candidate"]:
-            raise w.Halt("Merged file differs from verified candidate")
+        import repository as edits
+        if edits.wide(data):
+            edits.check_remote_tree(w, data, sha)
+        else:
+            content = assignment.read_file(w, data["repo"], sha, assignment.filename(data))
+            if hashlib.sha256(content).hexdigest() != data["candidate"]:
+                raise w.Halt("Merged file differs from verified candidate")
         result.update(merge=sha, outcome="merged")
     elif pr["state"] == "CLOSED":
         result["outcome"] = "deferred"

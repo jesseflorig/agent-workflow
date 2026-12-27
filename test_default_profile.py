@@ -50,10 +50,10 @@ class DefaultProfile(unittest.TestCase):
                     defaultBranchRef=dict(name="main", target=dict(oid="a"*40)))
         api = enter(patch.object(w, "require", return_value=json.dumps(dict(data=dict(repository=repo)))))
         enter(patch.object(sys, "argv", self.argv))
-        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="y") as ask:
-            w.main()
-            ask.assert_called_once()
-            self.assertIn("trust only", ask.call_args.args[0])
+        # Historical scoped trust records still support their saved policies.
+        trust = default_profile.trust_path(w, "example/site")
+        trust.parent.mkdir(parents=True)
+        w.save(trust, dict(repo_id="repo1", repo="example/site", branch="main", worker=self.worker))
         self.assertFalse(default_profile.location(w, "example/site").exists())
         assignment.read_file.assert_not_called()
         self.argv.append("--policy")
@@ -65,7 +65,7 @@ class DefaultProfile(unittest.TestCase):
         self.profile = default_profile.location(w, "example/site")
         self.approval = self.root / "approvals" / (self.digest + ".json")
         self.assertFalse(self.approval.exists())
-        self.assertEqual(api.call_count, 4)
+        self.assertEqual(api.call_count, 2)
         self.assertNotIn("issue", str(api.call_args_list))
         w.check_assignment.assert_not_called()
         self.argv[1:] = ["assign", "example/site", "2"]
@@ -202,18 +202,10 @@ class DefaultProfile(unittest.TestCase):
         self.assertFalse(path.exists())
         self.model.assert_not_called()
 
-    def test_readme_onboarding_new_and_existing_trust(self):
+    def test_historical_readme_profile(self):
         self.profile.rename(self.root / "previous.json")
         self.files["README.md"] = b"*This page has no scripts. See [docs](docs.md)*\n"
-        self.argv[1:] = ["configure", "example/site"]
-        for existing in (True, False):
-            if not existing:
-                self.profile.rename(self.root / "first.json")
-                default_profile.trust_path(w, "example/site").rename(self.root / "old-trust.json")
-            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="readme") as ask:
-                w.main()
-                ask.assert_called_once()
-            self.assertEqual(json.loads(self.profile.read_text())["mode"], "prose")
+        default_profile.save_profile(w, default_profile.readme_profile(self.receipt, self.worker))
         self.argv[1:] = ["assign", "example/site", "2"]
         with self.assertRaisesRegex(w.Halt, "mentioning README"):
             w.main()

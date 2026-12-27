@@ -6,6 +6,7 @@ import subprocess
 import identities
 import assignment
 import reply_model
+import repository
 import task_spec
 
 
@@ -18,7 +19,7 @@ def trust_path(w, repo):
     return w.ROOT / "trusted" / (repo.lower() + ".json")
 
 
-def trusted_worker(w, receipt):
+def trusted_worker(w, receipt, *, repository_only=False):
     path = trust_path(w, receipt["repo"])
     if path.is_symlink():
         raise w.Halt("Expected a local trust record")
@@ -29,7 +30,13 @@ def trusted_worker(w, receipt):
             or receipt["visibility"] != "PUBLIC" or not receipt.get("repo_id")
             or any(data.get(k) != receipt[k] for k in ("repo", "repo_id", "branch"))):
         raise w.Halt("Repository identity or branch differs from the trust record")
+    if repository_only and data.get("scope") != "repository":
+        return None
     return data["worker"]
+
+
+def repository_worker(w, receipt):
+    return trusted_worker(w, receipt, repository_only=True)
 
 
 def trust(w, receipt):
@@ -41,44 +48,23 @@ def trust(w, receipt):
     print("Visibility: Public")
     print("Default branch:", receipt["branch"])
     print("Worker:", worker)
-    has_policy = location(w, receipt["repo"]).exists()
-    if existing and has_policy:
-        print("Already trusted with a saved policy.")
+    if repository_worker(w, receipt):
+        print("Already trusted for repository-wide assignments.")
         return
-    if not has_policy:
-        print("Optional README policy: correct one opening sentence in README.md per assignment.")
-        print("A pinned built-in check protects links and code. Assigned issues use a paid model")
-        print("and can publish a preview and draft PR. No automatic merge.")
-    if existing:
-        choice = input("Already trusted. Type readme to enable this policy or Enter to skip: ")
-    elif has_policy:
-        choice = input("Trust this repository with its existing policy? [y/N] ")
-    else:
-        choice = input("Trust repository? [y = trust only / readme = trust and enable policy / N] ")
-    choice = choice.strip().lower()
-    enable = not has_policy and choice == "readme"
-    if not enable and (existing or choice not in ("y", "yes")):
+    print("Explicit assignments can edit any repository file, use paid Codex and push a draft PR.")
+    print("Pushes can trigger CI and previews before review. No automatic merge.")
+    if input("Trust this repository for assignments? [y/N] ").strip().lower() not in ("y", "yes"):
         print("No changes made.")
         return
-    if enable:
-        assignment.check_trial(w, w.ROOT / worker)
-        profile = readme_profile(receipt, worker)
-        assignment.pinned(w, receipt, profile["file"], profile["check"])
+    assignment.check_trial(w, w.ROOT / worker)
     current = w.check_repository(receipt["repo"])
     fields = ("repo", "repo_id", "branch")
-    if any(current[k] != receipt[k] for k in fields):
+    if any(current[k] != receipt[k] for k in fields) or trusted_worker(w, current) != existing:
         raise w.Halt("Repository changed during configuration")
-    if not existing:
-        path = trust_path(w, receipt["repo"])
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with path.open("x") as stream:
-            json.dump(dict(worker=worker, **{k: receipt[k] for k in fields}), stream, indent=2)
-    if enable:
-        if current["base"] != receipt["base"] or trusted_worker(w, current) != worker:
-            raise w.Halt("Repository changed. Run configure again to enable the README policy.")
-        save_profile(w, profile)
-    else:
-        print("Repository trusted. Assignment requires an approved edit policy.")
+    path = trust_path(w, receipt["repo"])
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    w.save(path, dict(worker=worker, scope="repository", **{k: receipt[k] for k in fields}))
+    print("Trusted for repository-wide assignments.")
 
 
 def readme_profile(receipt, worker):
@@ -93,6 +79,8 @@ def setup_policy(w, receipt, *, run_after=False, local_only=False):
     worker = trusted_worker(w, receipt)
     if not worker:
         raise w.Halt("Run ./agent configure REPO to trust this repository first")
+    if repository_worker(w, receipt):
+        raise w.Halt("Repository-wide assignments are already enabled")
     if location(w, receipt["repo"]).exists():
         raise w.Halt("A default policy already exists. Review it before proceeding.")
     assignment.check_trial(w, w.ROOT / worker)
@@ -132,6 +120,9 @@ def save_profile(w, profile):
 
 
 def resolve(w, receipt):
+    worker = repository_worker(w, receipt)
+    if worker:
+        return repository.contract(receipt, worker)
     path = location(w, receipt["repo"])
     if not path.exists() and not path.is_symlink():
         return None
@@ -173,6 +164,8 @@ def issue_input(w, approval):
     if (task_spec.digest(raw.encode()) != approval["content_sha256"]
             or len(raw) > 12000 or reply_model.SENSITIVE.search(raw)):
         raise w.Halt("Issue changed, too long or potentially sensitive. Review manually.")
+    if repository.wide(approval) and current.get("repo_id") != approval.get("repo_id"):
+        raise w.Halt("Repository identity changed")
     if approval["mode"] == "prose" and not re.search(r"(?i)\breadme\b", text["title"] + " " + text["body"]):
         raise w.Halt("This policy requires an issue mentioning README")
     return text

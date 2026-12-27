@@ -1,4 +1,4 @@
-"""Run a host-approved public single-file assignment with a retained worker."""
+"""Run an explicit public issue assignment with a retained worker."""
 import base64
 import difflib
 import fcntl
@@ -13,14 +13,17 @@ import subprocess
 import sys
 import tempfile
 
+import repository
 import task_spec
 from task_spec import filename
 
-# Only a reviewed host brief reaches Codex. GitHub text is fingerprinted, never executed.
+# Bind stored approvals to the exact issue contents and base commit.
 FIELDS = ("repo", "issue", "base", "branch", "content_sha256", "visibility")
 
 
 def matching(w, receipt, approval):
+    if repository.wide(approval) and (not approval.get("repo_id") or receipt.get("repo_id") != approval["repo_id"]):
+        raise w.Halt("Repository identity changed")
     if receipt["visibility"] != "PUBLIC" or any(
             receipt[k] != approval.get(k) for k in FIELDS):
         raise w.Halt("Live assignment requires a matching public issue and base approval")
@@ -207,7 +210,7 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
     save_default = False
     if path.is_file():
         approval = json.loads(path.read_text())
-        if "default_profile" in approval and default_profile.resolve(w, receipt) != approval:
+        if ("default_profile" in approval or repository.wide(approval)) and default_profile.resolve(w, receipt) != approval:
             raise w.Halt("Default profile changed or removed. Review the saved assignment.")
     elif revision or retry:
         raise w.Halt("Live assignment requires a reviewed host approval")
@@ -250,14 +253,22 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
         w.check_scope(name)
         if not w.openai_entry(name):
             raise w.Halt("Worker credential missing")
-        check = task_spec.prepare(w, approval, read_file)
-        file = filename(approval)
+        wide = repository.wide(approval)
+        if wide:
+            if revision:
+                raise w.Halt("The revise command currently supports append-only assignments")
+            root = repository.source(w, receipt)
+            file = approval["file"]
+            receipt.update(mode="repository")
+        else:
+            check = task_spec.prepare(w, approval, read_file)
+            file = filename(approval)
+            original = baseline = source(w, approval)
+            snippet = task_spec.fragment(w, original, approval)
+            if revision and approval["mode"] != "append":
+                raise w.Halt("Only append tasks can be revised")
         receipt.update(file=file, profile=approval["profile"], contract=task_spec.fingerprint(approval),
                        title=approval["title"], summary=approval["summary"], report=approval.get("report"))
-        original = baseline = source(w, approval)
-        snippet = task_spec.fragment(w, original, approval)
-        if revision and approval["mode"] != "append":
-            raise w.Halt("Only append tasks can be revised")
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
@@ -267,19 +278,25 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
             receipt["prior_attempts"] = retry_history(w, dest, receipt, approval)
         elif dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
-        if "default_profile" in approval:
+        if wide or "default_profile" in approval:
             issue_text = default_profile.issue_input(w, approval)
-            print("Repository default", approval["profile"], file, approval["check"])
+            if wide:
+                print("Repository-wide assignment", receipt["repo"], receipt["issue"])
+            else:
+                print("Repository default", approval["profile"], file, approval["check"])
             if save_default and not dry_run:
                 store_approval(w, receipt, approval)
         if dry_run:
-            print("Approved", file, "and stopped worker checked")
+            print("Approved", receipt["repo"] if wide else file, "and stopped worker checked")
             return False
         if not retry:
             dest.mkdir()
 
         def recheck():
-            matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
+            current = w.check_assignment(receipt["repo"], receipt["issue"])
+            matching(w, current, approval)
+            if wide and default_profile.repository_worker(w, current) != name:
+                raise w.Halt("Repository trust changed")
             if revision:
                 check_head(w, receipt["repo"], *revision[:2])
 
@@ -290,26 +307,35 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
 
         record("reserved", worker=name)
         try:
+            if wide:
+                bundle = repository.snapshot(w, root, receipt["base"])
             with w.active(name):
                 w.preflight(name, home / "worker")
                 w.reuse_worker(name)
                 recheck()
                 record("working")
-                content = baseline if revision else snippet
-                if "default_profile" in approval:
-                    edited = default_profile.generate(w, approval, issue_text, content, brief, revision)
+                if wide:
+                    candidate = repository.generate(w, name, bundle, issue_text)
                 else:
-                    edited = generate(w, name, content, brief, revise=bool(revision), file=file, mode=approval["mode"])
-            candidate = task_spec.assemble(w, original, approval, snippet, edited)
-            if candidate == baseline:
-                raise w.Halt("Worker returned an unchanged file")
+                    content = baseline if revision else snippet
+                    if "default_profile" in approval:
+                        edited = default_profile.generate(w, approval, issue_text, content, brief, revision)
+                    else:
+                        edited = generate(w, name, content, brief, revise=bool(revision), file=file, mode=approval["mode"])
+                    candidate = task_spec.assemble(w, original, approval, snippet, edited)
+                    if candidate == baseline:
+                        raise w.Halt("Worker returned an unchanged file")
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
-            sequence = len(list(dest.parent.glob("revision-*/result.json"))) if revision else 0
-            peer = verify(w, home, candidate, approval, check, sequence)
+            if wide:
+                peer, receipt["tree"] = repository.verify(w, home, bundle, candidate, approval)
+            else:
+                sequence = len(list(dest.parent.glob("revision-*/result.json"))) if revision else 0
+                peer = verify(w, home, candidate, approval, check, sequence)
             recheck()
-            patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
-                                         "a/" + file, "b/" + file)
-            (dest / "candidate.patch").write_text("".join(patch))
+            if not wide:
+                patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
+                                             "a/" + file, "b/" + file)
+                (dest / "candidate.patch").write_text("".join(patch))
             (dest / file).write_bytes(candidate)
             record("review", verifier=peer)
             proof = home / peer / "result.json"
@@ -366,13 +392,18 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
             raise w.Halt("Deferred commit mismatch")
         if restore and previous["stage"] != "deferred":
             raise w.Halt("Only deferred reviews can be restored")
-        if not previous.get("file"):
-            raise w.Halt("Local candidate changed or missing")
-        content = path.with_name(filename(previous)).read_bytes()
-        if hashlib.sha256(content).hexdigest() != previous["candidate"]:
-            raise w.Halt("Local candidate changed")
-        if read_file(w, repo, head, filename(previous)) != content:
-            raise w.Halt("Published file differs from latest candidate")
+        if repository.wide(previous):
+            import publish
+            publish.evidence(w, path, previous)
+            repository.check_remote_tree(w, previous, head)
+        else:
+            if not previous.get("file"):
+                raise w.Halt("Local candidate changed or missing")
+            content = path.with_name(filename(previous)).read_bytes()
+            if hashlib.sha256(content).hexdigest() != previous["candidate"]:
+                raise w.Halt("Local candidate changed")
+            if read_file(w, repo, head, filename(previous)) != content:
+                raise w.Halt("Published file differs from latest candidate")
         check_head(w, repo, branch, head)
         if previous["stage"] == "deferred" and not restore:
             print("Already deferred", head)

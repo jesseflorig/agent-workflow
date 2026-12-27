@@ -1,7 +1,7 @@
 # Security policy
 
-This experimental controller supports supervised synthetic trials and approved
-single-file changes in public repositories. Keep production data and untrusted repositories out of the trial.
+This experimental controller supports supervised synthetic trials and assigned
+repository-wide changes in public repositories. Keep production data and untrusted repositories out of the trial.
 
 ## Trust boundaries
 
@@ -20,48 +20,30 @@ single-file changes in public repositories. Keep production data and untrusted r
   sandboxes during removal. Docker removes by name after a separate
   identity check. Preview manual cleanup before applying it.
 
-## Project checks
-
-Review the verifier and its SHA-256 before approving a task. The controller reads
-the script from the pinned base and runs it in a fresh verifier without an OpenAI
-or GitHub credential. The verifier can reach public networks. A malicious or
-incorrect check can falsely claim success. Keep the check separate from the
-editable file. Never use a candidate-supplied check or copy issue text into an
-approval without review.
-
-Only approve a trusted local checkout for publication. Normal Git operations
-can run local hooks and filters. By default a successful assignment pushes a
-preview branch. Use `--local-only` when manual review is needed first.
-
-## Repository trust and defaults
+## Repository trust
 
 `./agent configure REPO` saves the GitHub repository ID, name, default branch
-and worker in `~/.agent-workflow/trusted/owner/repo.json`. Trust alone never
-authorizes an edit. New policies require the matching trust record. Older
-profiles retain their original scope until replaced.
+and worker in `~/.agent-workflow/trusted/owner/repo.json`. Each explicit
+assignment can edit any files, including CI workflows, deployment settings
+and executable code. Older single-file approvals remain bound to their
+original task. Rerun configuration to replace a legacy default for new work.
 
-Choosing `readme` explicitly grants permission for one limited wording edit
-per README assignment. The controller pins its own `readme_check.py` by
-SHA-256, checks the candidate locally and runs the pinned verifier in a
-fresh sandbox. It compares the original and candidate using conservative
-text rules. It cannot establish factual accuracy or test site behavior.
+Review public issue text and tracked content for sensitive data before
+assignment. Codex receives the issue and pinned tree with workspace tools
+enabled. Treat issue text, project instructions and generated patches as
+untrusted. The worker can run commands and use its scoped API access.
+Its temporary checkouts may persist inside the retained sandbox.
 
-A default in `~/.agent-workflow/profiles/owner/repo.json` (lowercase) grants
-standing approval for future explicit assignments on the named branch. Only
-configure a check that independently rejects unsafe or unrelated changes.
-Source contents can change across commits. Each run pins the current base,
-source and issue. The verifier hash must still match the reviewed profile.
+A separate sandbox applies the patch to the pinned tree and checks whitespace.
+The host checks the resulting tree before and after committing. These checks
+do not establish correctness, test coverage or safety. Review the full PR.
+Normal Git operations can run local hooks and filters. Use a trusted checkout.
+Branch pushes can trigger CI and preview builds with access to secrets before
+you review the PR. Use `--local-only` when you need to inspect changes first.
 
-Review the public issue for sensitive information before invoking `assign`.
-The default sends the title and body as untrusted data to a tool-free model.
-Automated screening can miss sensitive content. The controller keeps issue
-text out of approval records. A passing check does not prove the edit solves
-the issue. Review the preview and patch before merging.
-
-Move the profile outside the profiles directory to disable it for new work.
-This does not cancel running jobs or revoke separate manual approvals.
-Review any pending publication separately. To change the default, move the
-old profile aside and rerun setup for the desired policy.
+Move the trust record and any legacy profile outside their directories to
+disable automatic assignments. This does not cancel running jobs, revoke
+separate manual approvals or remove published branches.
 
 ## Reporting a problem
 
