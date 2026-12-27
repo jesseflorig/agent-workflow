@@ -569,3 +569,83 @@ class Trials(unittest.TestCase):
                 self.cli(command, 'example/site', '2')
             self.assertEqual(error.exception.code, 2)
         self.assertFalse(self.calls)
+
+    def test_assignment_pipeline(self):
+        self.run_assignment_case(False)
+
+    def test_assignment_failed_preflight_never_calls_model(self):
+        self.run_assignment_case(True)
+
+    def run_assignment_case(self, fail):
+        import assignment
+        import hashlib
+        name = self.lifecycle_fixture()
+        home = self.home
+        w.save(home / 'state.json', dict(self.state(), scoped_key=True))
+        receipt = dict(repo='example/site', issue=8, base='a'*40, branch='main',
+                       visibility='PUBLIC', content_sha256='b'*64, stage='preview')
+        css = b'body {}\n'
+        candidate = css + b'body { background: linear-gradient(white, silver); }\n'
+        approval = dict(receipt, worker=name, brief='approved')
+        (self.root/'approvals').mkdir()
+        w.save(self.root/'approvals'/('b'*64+'.json'), approval)
+        with contextlib.ExitStack() as stack:
+            for key in ('check_scope', 'openai_entry', 'preflight', 'reuse_worker'):
+                stack.enter_context(patch.object(w, key, return_value=True))
+            stack.enter_context(patch.object(w, 'check_assignment', side_effect=lambda *_: receipt.copy()))
+            stack.enter_context(patch.object(assignment, 'source', return_value=css))
+            gen = stack.enter_context(patch.object(assignment, 'generate', return_value=candidate))
+            verify = stack.enter_context(patch.object(assignment, 'verify', return_value='peer'))
+            self.cli('assign', 'example/site', '8', '--dry-run')
+            gen.assert_not_called()
+            dest = self.root/('assignment-'+'b'*64)
+            self.assertFalse(dest.exists())
+            if fail:
+                w.preflight.side_effect = w.Halt('isolation failed')
+                with self.assertRaisesRegex(w.Halt, 'isolation failed'):
+                    self.cli('assign', 'example/site', '8')
+                gen.assert_not_called()
+                verify.assert_not_called()
+                self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'interrupted')
+                return
+            self.cli('assign', 'example/site', '8')
+            verify.assert_called_once_with(w, home, candidate, approval)
+            self.assertEqual((dest/'style.css').read_bytes(), candidate)
+            self.assertIn('+body', (dest/'candidate.patch').read_text())
+            self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'review')
+            with self.assertRaisesRegex(w.Halt, 'already reserved'):
+                self.cli('assign', 'example/site', '8')
+            gen.assert_called_once()
+
+    def test_assignment_approval_scope(self):
+        import assignment
+        approved = dict(repo='example/site', issue=8, base='a'*40, branch='main',
+                        visibility='PUBLIC', content_sha256='b'*64, worker='trial-'+'0'*12)
+        for key in assignment.FIELDS:
+            with self.assertRaises(w.Halt):
+                assignment.matching(w, dict(approved, **{key: 'changed'}), approved)
+
+    def test_assignment_rejects_unexpected_css(self):
+        import assignment
+        for candidate in (b'changed', b'base', b'base @import "remote";', b'base </style>',
+                          b'base url(remote)', b'base' + b'x'*4097):
+            with self.assertRaises(w.Halt):
+                assignment.validate(w, b'base', candidate + b"\n")
+
+    def test_gradient_verifier_checks_baseline_and_motion(self):
+        import assignment
+        import hashlib
+        css = b'body {}\n'
+        extra = (b'body {background:linear-gradient(white,silver)}\n'
+                 b'@media (prefers-reduced-motion: no-preference){body{animation: drift 4s}}\n'
+                 b'@keyframes drift {to {background-position:100%}}\n')
+        for data in (css + extra, css, b'changed' + extra, css + extra.replace(b'4s', b'4s infinite')):
+            (self.root/'style.css').write_bytes(data)
+            result = subprocess.run([w.sys.executable, '-c', assignment.GRADIENT_CHECK,
+                                     hashlib.sha256(css).hexdigest(), str(len(css))],
+                                    cwd=self.root, capture_output=True, text=True)
+            if data == css + extra:
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout.strip(), hashlib.sha256(data).hexdigest())
+            else:
+                self.assertNotEqual(result.returncode, 0)

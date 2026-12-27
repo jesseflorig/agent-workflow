@@ -384,8 +384,9 @@ def check_assignment(repo, number):
 
 def assign(repo, number, dry_run):
     receipt = check_assignment(repo, number)
-    if not dry_run:
-        raise Halt("Live assignment is not implemented. Use --dry-run to preview eligibility.")
+    import assignment
+    if assignment.run(sys.modules[__name__], receipt, dry_run):
+        return 0
     path = ROOT / ("assignment-preview-" + secrets.token_hex(6) + ".json")
     save(path, receipt)
     print("GitHub eligibility passed", path.name, receipt["visibility"], "base", receipt["base"][:12])
@@ -588,7 +589,7 @@ def main():
     sub.add_parser("review").add_argument("id")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    assignment = sub.add_parser("assign", help="Check GitHub issue eligibility (dry run only)",
+    assignment = sub.add_parser("assign", help="Run an approved stylesheet assignment or preview eligibility",
                                 allow_abbrev=False)
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
