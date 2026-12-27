@@ -721,3 +721,78 @@ class Trials(unittest.TestCase):
         self.assertIn('patch', rows[0])
         self.assertNotIn('patch', rows[1])
         self.assertFalse(self.calls)
+
+    def decision_fixture(self):
+        import hashlib
+        worker = 'trial-' + '1'*12
+        (self.root/worker).mkdir()
+        folder = self.root/'assignment-example'
+        folder.mkdir()
+        css = b'body {}\n'
+        (folder/'style.css').write_bytes(css)
+        path = folder/'result.json'
+        w.save(path, dict(repo='example/site', issue=8, worker=worker, time='1',
+                          stage='review', base='a'*40, candidate=hashlib.sha256(css).hexdigest()))
+        return path, ('example/site', '8', '--branch', 'agent/8-gradient', '--head', 'b'*40)
+
+    def test_decision_cycle_preserves_history_and_avoids_duplicate_writes(self):
+        path, args = self.decision_fixture()
+        before = path.read_bytes()
+        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
+            self.cli('reject', '--defer', *args, '--dry-run')
+            self.assertEqual(path.read_bytes(), before)
+            self.cli('reject', '--defer', *args)
+            parked = path.read_bytes()
+            self.assertEqual(json.loads(parked)['stage'], 'deferred')
+            self.cli('reject', '--defer', *args)
+            self.cli('restore', *args, '--dry-run')
+            self.assertEqual(path.read_bytes(), parked)
+            self.cli('restore', *args)
+            restored = json.loads(path.read_text())
+            self.assertEqual(restored['stage'], 'review')
+            self.assertEqual([d['decision'] for d in restored['decisions']], ['declined', 'restored'])
+            with self.assertRaisesRegex(w.Halt, 'Only deferred'):
+                self.cli('restore', *args)
+        self.assertFalse(self.calls)
+
+    def test_restore_legacy_revision_leaves_parent_intact(self):
+        path, args = self.decision_fixture()
+        parent = path.read_bytes()
+        folder = path.parent/'revision-example'
+        folder.mkdir()
+        (folder/'style.css').write_bytes(b'body {}\n')
+        revision = folder/'result.json'
+        w.save(revision, dict(json.loads(parent), time='2', stage='deferred', decision='declined',
+                              decision_time='3', saved_head='b'*40, review_branch='agent/8-gradient'))
+        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
+            with self.assertRaisesRegex(w.Halt, 'commit mismatch'):
+                self.cli('restore', *args[:-1], 'c'*40)
+            self.cli('restore', *args)
+        self.assertEqual(path.read_bytes(), parent)
+        self.assertEqual(json.loads(revision.read_text())['decisions'][0]['time'], '3')
+
+    def test_decision_refuses_stale_or_modified_candidate(self):
+        path, args = self.decision_fixture()
+        before = path.read_bytes()
+        with patch('assignment.stylesheet', return_value=b'wrong'):
+            with self.assertRaisesRegex(w.Halt, 'Published stylesheet'):
+                self.cli('reject', '--defer', *args)
+        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='c'*40):
+            with self.assertRaisesRegex(w.Halt, 'branch moved'):
+                self.cli('reject', '--defer', *args)
+        path.with_name('style.css').write_bytes(b'changed')
+        with self.assertRaisesRegex(w.Halt, 'Local candidate'):
+            self.cli('reject', '--defer', *args)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_deferred_review_blocks_execution_before_worker_access(self):
+        import assignment
+        path, _ = self.decision_fixture()
+        data = dict(json.loads(path.read_text()), stage='deferred', branch='main',
+                    visibility='PUBLIC', content_sha256='d'*64, brief='approved')
+        w.save(path, data)
+        (self.root/'approvals').mkdir()
+        w.save(self.root/'approvals'/('d'*64+'.json'), data)
+        with self.assertRaisesRegex(w.Halt, 'Review deferred'):
+            assignment.run(w, data, False, ('agent/8-gradient', 'b'*40, 'feedback'))
+        self.assertFalse(self.calls)

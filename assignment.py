@@ -113,12 +113,14 @@ def check_head(w, repo, branch, head):
         raise w.Halt("Review branch moved. Inspect the new preview before revising.")
 
 
+def validate_preview(w, number, branch, head):
+    if not re.fullmatch(rf"agent/{number}-[A-Za-z0-9_-]+", branch) or not re.fullmatch("[a-f0-9]{40}", head):
+        raise w.Halt("Expected agent/ISSUE-description and a full reviewed commit SHA")
+
+
 def revision_input(w, root, approval, original, revision, receipt):
     branch, head, feedback = revision
-    if (not re.fullmatch(r"agent/[A-Za-z0-9_-]+", branch)
-            or not branch.startswith(f"agent/{receipt['issue']}-")
-            or not re.fullmatch("[a-f0-9]{40}", head)):
-        raise w.Halt("Expected agent/ISSUE-description and a full reviewed commit SHA")
+    validate_preview(w, receipt["issue"], branch, head)
     if not feedback.strip() or len(feedback) > 4000 or "\0" in feedback:
         raise w.Halt("Expected 1 to 4000 characters of reviewed feedback")
     parent = json.loads((root / "result.json").read_text())
@@ -148,6 +150,9 @@ def run(w, receipt, dry_run, revision=None):
         raise w.Halt("Missing reviewed assignment brief")
     with (home / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for _, previous in records(w, receipt["repo"], receipt["issue"]):
+            if previous["stage"] == "deferred":
+                raise w.Halt("Review deferred. Use agent restore before continuing.")
         state = json.loads((home / "state.json").read_text())
         if state["stage"] != "passed" or not state.get("scoped_key"):
             raise w.Halt("Expected a passed scoped trial")
@@ -209,21 +214,89 @@ def run(w, receipt, dry_run, revision=None):
             raise
 
 
-def review(w, repo, number):
-    """Show local review artifacts even if the issue or its branch changed."""
-    rows = []
+def records(w, repo, number):
     for path in w.ROOT.glob("assignment-*/result.json"):
         parent = json.loads(path.read_text())
         if parent["repo"].lower() != repo.lower() or parent["issue"] != number:
             continue
-        for record in [path, *path.parent.glob("revision-*/result.json")]:
+        yield path, parent
+        for record in path.parent.glob("revision-*/result.json"):
             data = json.loads(record.read_text())
-            entry = dict(time=data["time"], stage=data["stage"],
-                         input_commit=data.get("reviewed_head", data["base"]),
-                         candidate=data.get("candidate"), record=str(record))
-            if data["stage"] == "review":
-                entry["patch"] = str(record.with_name("candidate.patch"))
-            rows.append(entry)
+            if (data["repo"], data["issue"]) != (parent["repo"], parent["issue"]):
+                raise w.Halt("Revision identity mismatch")
+            yield record, data
+
+
+def latest_review(w, repo, number):
+    candidates = [(p, d) for p, d in records(w, repo, number)
+                  if d["stage"] in ("review", "deferred")]
+    if not candidates:
+        raise w.Halt("No completed review for this issue")
+    latest = max(data["time"] for _, data in candidates)
+    matches = [(p, d) for p, d in candidates if d["time"] == latest]
+    if len(matches) != 1:
+        raise w.Halt("Ambiguous latest review")
+    return matches[0]
+
+
+def decide(w, repo, number, branch, head, restore=False, dry_run=False):
+    """Record a local decision for the latest verified, published CSS candidate."""
+    validate_preview(w, number, branch, head)
+    path, previous = latest_review(w, repo, number)
+    worker = previous["worker"]
+    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+        raise w.Halt("Invalid review worker")
+    with (w.ROOT / worker / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if latest_review(w, repo, number) != (path, previous):
+            raise w.Halt("Review changed while acquiring lock")
+        if previous.get("review_branch", branch) != branch:
+            raise w.Halt("Review branch mismatch")
+        if previous["stage"] == "deferred" and previous.get("saved_head") != head:
+            raise w.Halt("Deferred commit mismatch")
+        if restore and previous["stage"] != "deferred":
+            raise w.Halt("Only deferred reviews can be restored")
+        css = path.with_name("style.css").read_bytes()
+        if hashlib.sha256(css).hexdigest() != previous["candidate"]:
+            raise w.Halt("Local candidate changed")
+        if stylesheet(w, repo, head) != css:
+            raise w.Halt("Published stylesheet differs from latest candidate")
+        check_head(w, repo, branch, head)
+        if previous["stage"] == "deferred" and not restore:
+            print("Already deferred", head)
+            return 0
+        stage = "review" if restore else "deferred"
+        if dry_run:
+            print("Preview only. Target stage", stage, head)
+            return 0
+        history = previous.setdefault("decisions", [])
+        # Preserve decisions recorded manually before the controller kept history.
+        if not history and previous.get("decision"):
+            history.append(dict(decision=previous["decision"], time=previous["decision_time"],
+                                head=previous["saved_head"]))
+        decision = "restored" if restore else "declined"
+        timestamp = w.now()
+        history.append(dict(decision=decision, time=timestamp, head=head))
+        previous.update(stage=stage, decision=decision, decision_time=timestamp,
+                        saved_head=head, review_branch=branch)
+        w.save(path, previous)
+        print("Local review", stage, head)
+        return 0
+
+
+def review(w, repo, number):
+    """Show local review artifacts even if the issue or its branch changed."""
+    rows = []
+    for record, data in records(w, repo, number):
+        entry = dict(time=data["time"], stage=data["stage"],
+                     input_commit=data.get("reviewed_head", data["base"]),
+                     candidate=data.get("candidate"), record=str(record))
+        for field in ("review_branch", "saved_head", "decision", "decision_time", "decisions"):
+            if field in data:
+                entry[field] = data[field]
+        if data["stage"] in ("review", "deferred"):
+            entry["patch"] = str(record.with_name("candidate.patch"))
+        rows.append(entry)
     if not rows:
         raise w.Halt("No local assignments for this issue")
     print(json.dumps(sorted(rows, key=lambda row: row["time"]), indent=2))

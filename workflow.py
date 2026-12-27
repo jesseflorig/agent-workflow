@@ -589,6 +589,17 @@ def main():
     review = sub.add_parser("review", help="Inspect a trial or local issue revision history")
     review.add_argument("id", help="Trial ID or owner/repo")
     review.add_argument("number", type=int, nargs="?", help="Issue number for owner/repo")
+    reject = sub.add_parser("reject", help="Defer the latest local review", allow_abbrev=False)
+    reject.add_argument("--defer", action="store_true", required=True,
+                        help="Keep the branch and evidence for later")
+    restore = sub.add_parser("restore", help="Return a deferred decision to local review",
+                             allow_abbrev=False)
+    for decision in (reject, restore):
+        decision.add_argument("repo")
+        decision.add_argument("number", type=int)
+        decision.add_argument("--branch", required=True, help="agent/ISSUE-description")
+        decision.add_argument("--head", required=True, help="Full published commit SHA")
+        decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
     assignment = sub.add_parser("assign", help="Run an approved stylesheet assignment or preview eligibility",
@@ -621,6 +632,10 @@ def main():
     if args.action == "review" and args.number is not None:
         from assignment import review
         return review(sys.modules[__name__], args.id, args.number)
+    if args.action in ("reject", "restore"):
+        from assignment import decide
+        return decide(sys.modules[__name__], args.repo, args.number, args.branch, args.head,
+                      restore=args.action == "restore", dry_run=args.dry_run)
     if args.action == "revise":
         feedback = args.feedback_file.read_text().strip()
         return assign(args.repo, args.number, args.dry_run, (args.branch, args.head, feedback))
