@@ -8,6 +8,7 @@ import re
 import secrets
 
 import source_link
+import resume_label
 
 # Only a reviewed host brief reaches Codex. GitHub text is fingerprinted, never executed.
 FIELDS = ("repo", "issue", "base", "branch", "content_sha256", "visibility")
@@ -24,7 +25,8 @@ def matching(w, receipt, approval):
 
 
 def filename(data):
-    return {"gradient": "style.css", "source-link": "index.html"}[data.get("profile", "gradient")]
+    return {"gradient": "style.css", "source-link": "index.html",
+            "resume-label": "index.html"}[data.get("profile", "gradient")]
 
 
 def read_file(w, repo, commit, file):
@@ -58,7 +60,7 @@ def generate(w, name, content, brief, *, revise=False, file="style.css"):
     scope = ("Replace only the previously appended gradient section starting at the second "
              "body rule. Preserve the original prefix byte for byte. " if revise else "Append CSS only. ")
     if file == "index.html":
-        scope = "Only the Source anchor is provided. Change its href and preserve every other byte. "
+        scope = "Only one anchor is provided. Make the requested edit and preserve every other byte. "
     else:
         scope += "No comments, URLs or imports. "
     folder = "/tmp/assignment-" + secrets.token_hex(8)
@@ -101,7 +103,9 @@ def verify(w, home, candidate, approval):
     folder = root / "worker"
     file = filename(approval)
     w.populate(folder, {file: candidate})
-    if file == "index.html":
+    if approval.get("profile") == "resume-label":
+        check = (resume_label.CHECK, approval["pdf"], approval["html_sha256"])
+    elif file == "index.html":
         check = (source_link.CHECK, approval["old_url"], "https://github.com/" + approval["repo"],
                  approval["html_sha256"])
     else:
@@ -199,9 +203,15 @@ def run(w, receipt, dry_run, revision=None):
         original = baseline = source(w, approval)
         if file == "index.html":
             if revision:
-                raise w.Halt("Source link assignments permit only the approved URL replacement")
-            snippet = source_link.fragment(w, original, approval)
-            receipt.update(profile="source-link", old_url=approval["old_url"])
+                raise w.Halt("HTML assignments permit only the approved single change")
+            profile = approval["profile"]
+            handler = {"source-link": source_link, "resume-label": resume_label}[profile]
+            snippet = handler.fragment(w, original, approval)
+            receipt["profile"] = profile
+            if profile == "resume-label":
+                resume_label.check_pdf(w, approval)
+            else:
+                receipt["old_url"] = approval["old_url"]
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
@@ -233,7 +243,7 @@ def run(w, receipt, dry_run, revision=None):
                 record("working")
                 if file == "index.html":
                     edited = generate(w, name, snippet, brief, file=file)
-                    candidate = source_link.assemble(w, original, approval, snippet, edited)
+                    candidate = handler.assemble(w, original, approval, snippet, edited)
                 else:
                     candidate = generate(w, name, baseline, brief, revise=bool(revision))
             if candidate == baseline:

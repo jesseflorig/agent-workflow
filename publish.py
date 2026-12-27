@@ -97,7 +97,12 @@ def find_draft(w, data, branch, head, expected=None):
 
 
 def draft_text(data, head, url):
-    if data.get("profile") == "source-link":
+    if data.get("profile") == "resume-label":
+        title = "Identify the résumé as a PDF in the navigation"
+        details = ("The verifier confirmed the label is now Resume (PDF) and reversing that change "
+                   "reproduces the original HTML exactly. The local PDF resolved at the pinned commit. "
+                   "Check the accessible name and horizontal overflow at 320, 607, 608 and 1024 CSS pixels.")
+    elif data.get("profile") == "source-link":
         title = "Point the footer Source link directly to the canonical repository"
         details = "The verifier checked all eight links and confirmed only the Source destination changed."
         old = data.get("old_url")

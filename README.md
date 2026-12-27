@@ -2,7 +2,7 @@
 
 Run a supervised Codex trial on macOS. Codex fixes a broken résumé link in a disposable website, then a fresh Docker Sandbox checks the edit. The host keeps the results so you can review the run or resume after an interruption.
 
-The demo uses a synthetic site. An experimental assignment mode also checks GitHub issues and can produce a local patch for an approved gradient or footer Source link change. Only the explicit `publish` command pushes a verified local commit to a GitHub preview branch and opens a draft PR after Vercel reports success. Use `publish --dry-run` to check it first.
+The demo uses a synthetic site. An experimental assignment mode also checks GitHub issues and can produce a local patch for an approved gradient, footer Source link, or résumé label change. Only the explicit `publish` command pushes a verified local commit to a GitHub preview branch and opens a draft PR after Vercel reports success. Use `publish --dry-run` to check it first.
 
 ## Try it offline
 
