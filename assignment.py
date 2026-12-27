@@ -189,7 +189,7 @@ def run(w, receipt, dry_run, revision=None):
             if revision:
                 raise w.Halt("Source link assignments permit only the approved URL replacement")
             snippet = source_link.fragment(w, original, approval)
-            receipt["profile"] = "source-link"
+            receipt.update(profile="source-link", old_url=approval["old_url"])
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:

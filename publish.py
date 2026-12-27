@@ -73,6 +73,58 @@ def preview(w, repo, head):
     return {"state": "unverified"}
 
 
+def find_draft(w, data, branch, head, expected=None):
+    """Never revive a closed PR or push into a branch under unrelated review."""
+    from urllib.parse import quote
+    repo = data["repo"]
+    owner = repo.split("/")[0]
+    query = quote(owner + ":" + branch, safe="")
+    pulls = json.loads(w.require("gh", "api", "--hostname", "github.com",
+                                 f"repos/{repo}/pulls?state=all&head={query}&per_page=2"))
+    if not pulls and expected is None:
+        return None
+    if len(pulls) != 1:
+        raise w.Halt("Missing or ambiguous branch PR. Reconcile before publishing.")
+    pr = pulls[0]
+    source, target = pr["head"], pr["base"]
+    if (pr["state"] != "open" or pr["draft"] is not True
+            or source["ref"] != branch or source["sha"] != head
+            or target["ref"] != data["branch"] or target["sha"] != data["base"]
+            or any((side.get("repo") or {}).get("full_name") != repo for side in (source, target))
+            or (expected is not None and pr["number"] != expected)):
+        raise w.Halt("Branch PR is closed, ready, or mismatched. Review it before publishing.")
+    return dict(number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}")
+
+
+def draft_text(data, head, url):
+    if data.get("profile") == "source-link":
+        title = "Point the footer Source link directly to the canonical repository"
+        details = "The verifier checked all eight links and confirmed only the Source destination changed."
+        old = data.get("old_url")
+        if old and re.fullmatch(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", old):
+            details += f"\n\n- Before — {old}\n- After — https://github.com/{data['repo']}"
+    else:
+        title = "Add a monochrome gradient with reduced-motion support"
+        details = ("The verifier checked the original stylesheet prefix and gradient and motion markers. "
+                   "Review appearance, contrast, keyboard focus and reduced motion in the preview.")
+    body = (f"Refs #{data['issue']}\n\n{details}\n\n"
+            f"Only `{assignment.filename(data)}` changed. The committed file matches the independent "
+            f"verifier digest and passed `git diff --check`.\n\n[Vercel preview for `{head[:12]}`]({url})")
+    return title, body
+
+
+def ensure_draft(w, data, branch, head, url, expected):
+    existing = find_draft(w, data, branch, head, expected)
+    if existing:
+        return existing
+    title, body = draft_text(data, head, url)
+    created = json.loads(w.require("gh", "api", "--hostname", "github.com", "--method", "POST",
+                                  f"repos/{data['repo']}/pulls", "-f", "head=" + branch,
+                                  "-f", "base=" + data["branch"], "-F", "draft=true",
+                                  "-f", "title=" + title, "-f", "body=" + body))
+    return find_draft(w, data, branch, head, created["number"])
+
+
 def run(w, args):
     repo, number, branch, head = args.repo, args.number, args.branch, args.head
     assignment.validate_preview(w, number, branch, head)
@@ -98,6 +150,7 @@ def run(w, args):
         destination = check_checkout(w, git, data, branch, head, content)
         ref = "refs/heads/" + branch
         receipt = path.with_name("publication.json")
+        previous = {}
         if receipt.exists():
             previous = json.loads(receipt.read_text())
             if previous["head"] != head or previous["branch"] != branch:
@@ -115,14 +168,21 @@ def run(w, args):
         tip = remote()
         if tip != head and (tip != data.get("reviewed_head") or receipt.exists()):
             raise w.Halt("Unexpected remote branch state. Reconcile before publishing.")
+        expected = previous.get("pr", {}).get("number")
+        existing = find_draft(w, data, branch, tip, expected)
+        if existing:
+            expected = existing["number"]
         if args.dry_run:
             print("Already published" if tip == head else "Would push", head, branch)
+            print("Would reuse " + existing["url"] if existing else "Would create draft after preview success")
             return 0
         if tip != head:
             git("push", "--no-follow-tags", "--recurse-submodules=no", destination, head + ":" + ref)
             if remote() != head:
                 raise w.Halt("Remote commit unconfirmed after push")
         record = dict(head=head, branch=branch, candidate=data["candidate"], checked=w.now())
+        if existing:
+            record["pr"] = existing
         if not receipt.exists():
             w.save(receipt, dict(record, preview={"state": "unverified"}))
         print("Published", head, branch, flush=True)
@@ -131,4 +191,12 @@ def run(w, args):
         print("Vercel preview", record["preview"].get("url", record["preview"]["state"]))
         if record["preview"]["state"] == "unverified":
             print("Repeat this command to check again. An unchanged remote head skips the push.")
-        return 0 if record["preview"]["state"] == "success" else 1
+        if record["preview"]["state"] != "success":
+            return 1
+        assignment.matching(w, w.check_assignment(repo, number), data)
+        if remote() != head:
+            raise w.Halt("Remote head changed before draft creation")
+        record["pr"] = ensure_draft(w, data, branch, head, record["preview"]["url"], expected)
+        w.save(receipt, record)
+        print("Draft PR", record["pr"]["url"])
+        return 0

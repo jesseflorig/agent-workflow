@@ -53,13 +53,38 @@ class Publication(unittest.TestCase):
         self.stack.enter_context(patch.object(w, "ROOT", self.root))
         self.stack.enter_context(patch.object(w, "check_assignment", return_value=self.data.copy()))
         self.stack.enter_context(patch.object(w, "require", side_effect=self.dispatch))
+        self.pulls = []
+        self.posts = []
         self.pushes = 0
         self.deployments = []
         self.statuses = []
         self.url = "git@github.com:example/site.git"
 
+    def draft(self):
+        repo = dict(full_name=self.data["repo"])
+        return dict(state="open", number=42, draft=True,
+                    head=dict(ref="agent/8-gradient", sha=self.head, repo=repo),
+                    base=dict(ref="main", sha=self.data["base"], repo=repo))
+
+    def successful_preview(self):
+        bot = dict(login="vercel[bot]")
+        self.deployments = [dict(id=1, sha=self.head, environment="Preview", creator=bot)]
+        self.statuses = [dict(state="success", creator=bot, environment_url="https://demo.vercel.app")]
+
     def dispatch(self, *args):
         if args[0] == "gh":
+            if "POST" in args:
+                self.assertIn("repos/example/site/pulls", args)
+                self.assertIn("draft=true", args)
+                self.assertIn("head=agent/8-gradient", args)
+                self.assertIn("base=main", args)
+                self.assertFalse(self.pulls)
+                self.posts.append(args)
+                self.pulls.append(self.draft())
+                return json.dumps(self.pulls[0])
+            if "/pulls?" in args[-1]:
+                self.assertIn("head=example%3Aagent%2F8-gradient", args[-1])
+                return json.dumps(self.pulls)
             return json.dumps(self.statuses if "/statuses?" in args[-1] else self.deployments)
         self.assertEqual(args[:2], ("git", "-C"))
         cmd = args[3:]
@@ -84,7 +109,9 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.cli("--dry-run"), 0)
         self.assertEqual(self.pushes, 0)
         self.assertFalse(receipt.exists())
+        self.assertFalse(self.posts)
         self.assertEqual(self.cli(), 1)
+        self.assertFalse(self.posts)
         self.assertEqual(json.loads(receipt.read_text())["preview"]["state"], "unverified")
         self.assertEqual(self.git("ls-remote", self.remote).split()[0], self.head)
         bot = dict(login="vercel[bot]")
@@ -185,3 +212,98 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.pushes, 0)
         self.assertEqual(self.cli(), 1)
         self.assertEqual(self.pushes, 1)
+
+    def test_create_once_and_reuse_after_retry(self):
+        self.successful_preview()
+        self.assertEqual(self.cli(), 0)
+        self.assertEqual(self.cli(), 0)
+        self.assertEqual((self.pushes, len(self.posts)), (1, 1))
+        body = next(x for x in self.posts[0] if x.startswith("body="))
+        self.assertIn("Refs #8", body)
+        self.assertIn("https://demo.vercel.app", body)
+        self.assertIn(self.head[:12], body)
+        result = json.loads((self.dest/"publication.json").read_text())
+        self.assertEqual(result["pr"], dict(number=42, url="https://github.com/example/site/pull/42"))
+
+    def test_recover_after_github_created_draft_but_response_lost(self):
+        self.successful_preview()
+        def unreliable(*args):
+            result = self.dispatch(*args)
+            if "POST" in args:
+                raise RuntimeError("timeout")
+            return result
+        with patch.object(w, "require", side_effect=unreliable):
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                self.cli()
+        self.assertEqual(self.cli(), 0)
+        self.assertEqual((self.pushes, len(self.posts)), (1, 1))
+
+    def test_closed_ready_wrong_base_and_ambiguous_prs_block_push(self):
+        self.data["reviewed_head"] = self.data["base"]
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        for changes in (dict(state="closed"), dict(draft=False),
+                        dict(base=dict(ref="other")), dict(number=12)):
+            pr = self.draft()
+            pr["head"]["sha"] = self.data["base"]
+            pr.update(changes)
+            self.pulls = [pr] if "number" not in changes else [pr, self.draft()]
+            with self.assertRaises(w.Halt):
+                self.cli()
+        self.assertEqual(self.pushes, 0)
+        self.assertFalse(self.posts)
+
+    def test_missing_recorded_draft_is_not_replaced(self):
+        self.successful_preview()
+        self.cli()
+        self.pulls.clear()
+        with self.assertRaisesRegex(w.Halt, "Missing"):
+            self.cli()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_failed_preview_never_opens_pr(self):
+        self.successful_preview()
+        self.statuses[0]["state"] = "failure"
+        self.assertEqual(self.cli(), 1)
+        self.assertFalse(self.posts)
+
+    def test_link_draft_describes_verified_change(self):
+        data = dict(self.data, profile="source-link", old_url="https://github.com/example/old")
+        title, body = publish.draft_text(data, self.head, "https://demo.vercel.app")
+        self.assertIn("Source", title)
+        self.assertIn(data["old_url"], body)
+        self.assertIn("https://github.com/example/site", body)
+        self.assertIn("index.html", body)
+
+    def test_revision_reuses_open_draft_without_editing_it(self):
+        self.data["reviewed_head"] = self.data["base"]
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        self.pulls = [self.draft()]
+        self.pulls[0]["head"]["sha"] = self.data["base"]
+        self.successful_preview()
+
+        def advance_branch(*args):
+            result = self.dispatch(*args)
+            if args[0] == "git" and args[3] == "push":
+                self.pulls[0]["head"]["sha"] = self.head
+            return result
+
+        with patch.object(w, "require", side_effect=advance_branch):
+            self.assertEqual(self.cli(), 0)
+        self.assertEqual(self.pushes, 1)
+        self.assertFalse(self.posts)
+        receipt = json.loads((self.dest/"publication.json").read_text())
+        self.assertEqual(receipt["pr"]["number"], 42)
+
+    def test_post_create_head_mismatch_does_not_record_success(self):
+        self.successful_preview()
+
+        def race(*args):
+            result = self.dispatch(*args)
+            if "POST" in args:
+                self.pulls[0]["head"]["sha"] = "d"*40
+            return result
+
+        with patch.object(w, "require", side_effect=race):
+            with self.assertRaisesRegex(w.Halt, "mismatched"):
+                self.cli()
+        self.assertNotIn("pr", json.loads((self.dest/"publication.json").read_text()))
