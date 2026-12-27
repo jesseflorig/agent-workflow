@@ -40,6 +40,12 @@ and worker in `~/.agent-workflow/trusted/owner/repo.json`. Trust alone never
 authorizes an edit. New policies require the matching trust record. Older
 profiles retain their original scope until replaced.
 
+Choosing `readme` explicitly grants permission for one limited wording edit
+per README assignment. The controller pins its own `readme_check.py` by
+SHA-256, checks the candidate locally and runs the pinned verifier in a
+fresh sandbox. It compares the original and candidate using conservative
+text rules. It cannot establish factual accuracy or test site behavior.
+
 A default in `~/.agent-workflow/profiles/owner/repo.json` (lowercase) grants
 standing approval for future explicit assignments on the named branch. Only
 configure a check that independently rejects unsafe or unrelated changes.
@@ -55,7 +61,7 @@ the issue. Review the preview and patch before merging.
 Move the profile outside the profiles directory to disable it for new work.
 This does not cancel running jobs or revoke separate manual approvals.
 Review any pending publication separately. To change the default, move the
-old profile aside and run `./agent configure OWNER/REPO --policy` again.
+old profile aside and rerun setup for the desired policy.
 
 ## Reporting a problem
 

@@ -257,7 +257,7 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
         original = baseline = source(w, approval)
         snippet = task_spec.fragment(w, original, approval)
         if revision and approval["mode"] != "append":
-            raise w.Halt("Exact replacement tasks cannot be revised")
+            raise w.Halt("Only append tasks can be revised")
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
@@ -434,7 +434,8 @@ def pinned(w, receipt, file, check):
         raise w.Halt("Enter a top-level repository file such as README.md, without a directory.") from None
     task_spec.verifier_path(w, data, file)
     for path, key in ((file, "source"), (check, "check")):
-        blob = read_file(w, receipt["repo"], receipt["base"], path)
+        blob = (task_spec.readme_verifier() if path == task_spec.README_CHECK
+                else read_file(w, receipt["repo"], receipt["base"], path))
         if not 0 < len(blob) <= 32768 or b"\0" in blob:
             raise w.Halt("Expected nonempty text files up to 32 KiB")
         blob.decode()

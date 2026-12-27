@@ -52,7 +52,8 @@ class DefaultProfile(unittest.TestCase):
         enter(patch.object(sys, "argv", self.argv))
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="y") as ask:
             w.main()
-            ask.assert_called_once_with("Trust this repository? [y/N] ")
+            ask.assert_called_once()
+            self.assertIn("trust only", ask.call_args.args[0])
         self.assertFalse(default_profile.location(w, "example/site").exists())
         assignment.read_file.assert_not_called()
         self.argv.append("--policy")
@@ -200,3 +201,30 @@ class DefaultProfile(unittest.TestCase):
             w.main()
         self.assertFalse(path.exists())
         self.model.assert_not_called()
+
+    def test_readme_onboarding_new_and_existing_trust(self):
+        self.profile.rename(self.root / "previous.json")
+        self.files["README.md"] = b"*This page has no scripts. See [docs](docs.md)*\n"
+        self.argv[1:] = ["configure", "example/site"]
+        for existing in (True, False):
+            if not existing:
+                self.profile.rename(self.root / "first.json")
+                default_profile.trust_path(w, "example/site").rename(self.root / "old-trust.json")
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="readme") as ask:
+                w.main()
+                ask.assert_called_once()
+            self.assertEqual(json.loads(self.profile.read_text())["mode"], "prose")
+        self.argv[1:] = ["assign", "example/site", "2"]
+        with self.assertRaisesRegex(w.Halt, "mentioning README"):
+            w.main()
+        self.model.assert_not_called()
+        self.issue["title"] = "Correct README wording"
+        self.receipt["content_sha256"] = task_spec.digest(json.dumps(list(self.issue.values())).encode())
+        with patch.object(task_spec, "readme_verifier", return_value=b"changed"), self.assertRaisesRegex(
+                w.Halt, "verifier changed"):
+            w.main()
+        self.model.assert_not_called()
+        self.model.return_value = json.dumps({"edit": "*This page uses analytics. See [docs](docs.md)*\n"})
+        self.assertEqual(w.main(), 0)
+        self.verify.assert_called_once()
+        self.publish.assert_called_once()

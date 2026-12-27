@@ -2,9 +2,9 @@
 
 [![Controller tests](https://github.com/jesseflorig/agent-workflow/actions/workflows/controller.yml/badge.svg?branch=main)](https://github.com/jesseflorig/agent-workflow/actions/workflows/controller.yml)
 
-A macOS CLI for taking a public GitHub issue from a supervised Codex assignment to a verified draft PR. Codex edits one approved file in Docker Sandboxes. A fresh sandbox runs the project's check. The host handles Git and GitHub. You review and merge.
+A macOS CLI for taking a public GitHub issue from a supervised Codex assignment to a verified draft PR. Codex edits one approved file in Docker Sandboxes. A fresh sandbox runs the approved check. The host handles Git and GitHub. You review and merge.
 
-The pilot supports one top-level text file per assignment, with either an exact replacement or a bounded append. A host approval pins the issue, base commit, edit scope and [project-owned Python check](task_spec.py).
+The pilot supports one top-level text file per assignment, with an exact replacement, bounded append or README wording correction. A host approval pins the issue, base commit, edit scope and [Python check](task_spec.py).
 
 ## Try it offline
 
@@ -35,21 +35,23 @@ Live assignments require a successful scoped trial and an authenticated GitHub C
 
 For `assign` and `configure`, you can use just `REPO` for the active GitHub CLI account on github.com. For example, `./agent assign my-site 7` uses that account as the owner. Use `OWNER/REPO` for organizations or another account.
 
-**Trust a repository.** Confirm the public repository, default branch and worker with `y`. Press Enter to cancel. This step saves a local preference without granting edit permissions or starting a worker.
+**Choose a policy during setup.** Confirm the public repository, default branch and worker.
 
 ```sh
 ./agent configure OWNER/REPO
 ```
 
-**Assign an issue.** The first assignment guides you through a reusable edit policy. Choose a file in the repository and a project check already on the default branch. Review the scope and verifier at the displayed commit. Type `approve` to save the policy and run the assignment. To approve the policy separately, use `./agent configure OWNER/REPO --policy`.
+- Type `readme` to trust the repo and allow one wording correction per assignment in the opening sentence of a paragraph in `README.md`. The issue must mention README. The [built-in verifier](readme_check.py) rejects changes to links, code and surrounding text. Review factual accuracy yourself.
+- Type `y` to trust only. The first interactive assignment will guide you through a custom file scope and a project-owned check. To do this separately, run `./agent configure OWNER/REPO --policy`.
+- Press Enter to cancel. Run setup again to add the README policy to a trusted repo without a policy.
 
-For later issues in scope, run one command and review the resulting draft PR.
+**Assign an issue.** For each issue in scope, run one command and review the resulting draft PR.
 
 ```sh
 ./agent assign OWNER/REPO ISSUE
 ```
 
-The default authorizes one worker, file, edit mode and pinned Python check across commits on that branch. The controller sends the public issue title, body and scoped source to a paid sandboxed model with tools disabled. It enforces a bounded append or the configured exact replacement and runs the project check before publication. A changed verifier stops the run.
+The controller sends the public issue title, body and scoped source to a paid sandboxed model with tools disabled. A changed verifier stops the run.
 
 An existing manual approval takes precedence. Without an approval or default, an interactive terminal prompts for a one-off assignment. See the [security policy](SECURITY.md) for scope and revocation.
 

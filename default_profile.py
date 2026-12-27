@@ -1,5 +1,6 @@
 """Repository standing approval. GitHub controls neither scope nor the verifier."""
 import json
+import re
 import subprocess
 
 import identities
@@ -40,21 +41,52 @@ def trust(w, receipt):
     print("Visibility: Public")
     print("Default branch:", receipt["branch"])
     print("Worker:", worker)
-    if existing:
-        print("Already trusted.")
+    has_policy = location(w, receipt["repo"]).exists()
+    if existing and has_policy:
+        print("Already trusted with a saved policy.")
         return
-    if input("Trust this repository? [y/N] ").strip().lower() not in ("y", "yes"):
+    if not has_policy:
+        print("Optional README policy: correct one opening sentence in README.md per assignment.")
+        print("A pinned built-in check protects links and code. Assigned issues use a paid model")
+        print("and can publish a preview and draft PR. No automatic merge.")
+    if existing:
+        choice = input("Already trusted. Type readme to enable this policy or Enter to skip: ")
+    elif has_policy:
+        choice = input("Trust this repository with its existing policy? [y/N] ")
+    else:
+        choice = input("Trust repository? [y = trust only / readme = trust and enable policy / N] ")
+    choice = choice.strip().lower()
+    enable = not has_policy and choice == "readme"
+    if not enable and (existing or choice not in ("y", "yes")):
         print("No changes made.")
         return
+    if enable:
+        assignment.check_trial(w, w.ROOT / worker)
+        profile = readme_profile(receipt, worker)
+        assignment.pinned(w, receipt, profile["file"], profile["check"])
     current = w.check_repository(receipt["repo"])
     fields = ("repo", "repo_id", "branch")
     if any(current[k] != receipt[k] for k in fields):
         raise w.Halt("Repository changed during configuration")
-    path = trust_path(w, receipt["repo"])
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.open("x") as stream:
-        json.dump(dict(worker=worker, **{k: receipt[k] for k in fields}), stream, indent=2)
-    print("Repository trusted. Assignment requires an approved edit policy.")
+    if not existing:
+        path = trust_path(w, receipt["repo"])
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("x") as stream:
+            json.dump(dict(worker=worker, **{k: receipt[k] for k in fields}), stream, indent=2)
+    if enable:
+        if current["base"] != receipt["base"] or trusted_worker(w, current) != worker:
+            raise w.Halt("Repository changed. Run configure again to enable the README policy.")
+        save_profile(w, profile)
+    else:
+        print("Repository trusted. Assignment requires an approved edit policy.")
+
+
+def readme_profile(receipt, worker):
+    return dict(repo=receipt["repo"], repo_id=receipt["repo_id"], branch=receipt["branch"],
+                worker=worker, file="README.md", profile="readme-prose", mode="prose",
+                check=task_spec.README_CHECK, check_sha256=task_spec.digest(task_spec.readme_verifier()),
+                brief="Correct README wording based on the issue. Never claim to have run tests or inspected other files.",
+                context="README wording only. The verifier checks edit scope, not factual accuracy.")
 
 
 def setup_policy(w, receipt, *, run_after=False, local_only=False):
@@ -68,7 +100,6 @@ def setup_policy(w, receipt, *, run_after=False, local_only=False):
 
 
 def configure(w, receipt, data, *, run_after=False, local_only=False):
-    path = location(w, receipt["repo"])
     profile = {k: v for k, v in data.items() if k not in {
         "issue", "visibility", "base", "source_bytes", "source_sha256", "content_sha256", "title", "summary"}}
     profile["repo_id"] = receipt["repo_id"]
@@ -86,6 +117,11 @@ def configure(w, receipt, data, *, run_after=False, local_only=False):
     if (any(current.get(k) != receipt.get(k) for k in keys)
             or trusted_worker(w, current) != data["worker"]):
         raise w.Halt("Repository changed during configuration. Review the new base.")
+    save_profile(w, profile)
+
+
+def save_profile(w, profile):
+    path = location(w, profile["repo"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with path.open("x") as stream:
@@ -117,6 +153,9 @@ def resolve(w, receipt):
             or not isinstance(profile["worker"], str) or not isinstance(profile["brief"], str)
             or not profile["brief"].strip()):
         raise w.Halt("Invalid or mismatched repository default profile")
+    if profile["mode"] == "prose":
+        if not worker or profile != readme_profile(receipt, worker):
+            raise w.Halt("README policy or verifier changed. Review before enabling again.")
     data = assignment.pinned(w, receipt, profile["file"], profile["check"])
     if data["check_sha256"] != profile["check_sha256"]:
         raise w.Halt("Default verifier changed. Review the new check before updating the profile.")
@@ -134,6 +173,8 @@ def issue_input(w, approval):
     if (task_spec.digest(raw.encode()) != approval["content_sha256"]
             or len(raw) > 12000 or reply_model.SENSITIVE.search(raw)):
         raise w.Halt("Issue changed, too long or potentially sensitive. Review manually.")
+    if approval["mode"] == "prose" and not re.search(r"(?i)\breadme\b", text["title"] + " " + text["body"]):
+        raise w.Halt("This policy requires an issue mentioning README")
     return text
 
 
@@ -142,6 +183,9 @@ def generate(w, approval, text, snippet, brief, revision):
     scope = "Return only the new suffix, ending in a newline."
     if revision:
         scope = "Return the entire revised file, changing only the previously appended section."
+    elif mode == "prose":
+        scope = ("Return the entire file, preserving every byte except one paragraph's first sentence. "
+                 "Preserve Markdown, links, emphasis, code and final newline. Use plain words and punctuation.")
     elif mode == "replace":
         scope = "Return exactly the approved replacement " + json.dumps(approval["after"])
     payload = dict(model="gpt-5.4-mini", tools=[], store=False, reasoning={"effort": "low"},

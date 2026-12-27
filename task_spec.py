@@ -1,8 +1,12 @@
 """Host-approved data only. Project verifier source never runs in the controller."""
+import base64
 import hashlib
 import json
+from pathlib import Path
 import re
 from urllib.parse import quote
+
+import readme_check
 
 
 def digest(data):
@@ -30,8 +34,17 @@ def historical(path, data):
     return data
 
 
+README_CHECK = "builtin:readme-prose"
+
+
+def readme_verifier():
+    return Path(__file__).with_name("readme_check.py").read_bytes()
+
+
 def verifier_path(w, approval, file):
     script = approval.get("check", "")
+    if script == README_CHECK and file == "README.md":
+        return script
     if (not isinstance(script, str) or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py", script)
             or script.lower() == file.lower()):
         raise w.Halt("Invalid project verifier path")
@@ -39,7 +52,7 @@ def verifier_path(w, approval, file):
 
 
 def prepare(w, approval, read_file):
-    if approval.get("mode") not in ("append", "replace"):
+    if approval.get("mode") not in ("append", "replace", "prose"):
         raise w.Halt("A reviewed file scope and pinned project verifier are required")
     try:
         file = filename(approval)
@@ -76,14 +89,24 @@ def prepare(w, approval, read_file):
         if w.require("gh", "api", "--hostname", "github.com", endpoint,
                      "--jq", 'select(.type == "file" and .size > 0) | .sha') != oid:
             raise w.Halt("Pinned project asset changed")
-    code = read_file(w, approval["repo"], approval["base"], script)
+    if approval["mode"] == "prose" or script == README_CHECK:
+        if (approval["mode"] != "prose" or script != README_CHECK or args
+                or not approval.get("default_profile")):
+            raise w.Halt("Expected a trusted README policy")
+        code = readme_verifier()
+        original = read_file(w, approval["repo"], approval["base"], file)
+        if digest(original) != approval["source_sha256"] or len(original) != approval["source_bytes"]:
+            raise w.Halt("README source changed")
+        args = [base64.b64encode(original).decode()]
+    else:
+        code = read_file(w, approval["repo"], approval["base"], script)
     if not 0 < len(code) <= 32768 or digest(code) != approval.get("check_sha256") or b"\0" in code:
         raise w.Halt("Unexpected project verifier")
     return (code.decode(), approval["source_sha256"], str(approval["source_bytes"]), *args)
 
 
 def fragment(w, original, approval):
-    if approval["mode"] == "append":
+    if approval["mode"] in ("append", "prose"):
         return original
     if not all(isinstance(approval.get(k), str) and "\0" not in approval[k] for k in ("before", "after")):
         raise w.Halt("Expected text replacement boundaries")
@@ -96,6 +119,10 @@ def fragment(w, original, approval):
 
 
 def assemble(w, original, approval, snippet, edited):
+    if approval["mode"] == "prose":
+        if not readme_check.allowed(original, edited):
+            raise w.Halt("Expected one README wording correction with markup preserved")
+        return edited
     if approval["mode"] == "replace":
         if edited != approval["after"].encode():
             raise w.Halt("Expected only the approved replacement")
