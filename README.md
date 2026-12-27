@@ -2,7 +2,7 @@
 
 Run a supervised Codex trial on macOS. Codex fixes a broken résumé link in a disposable website, then a fresh Docker Sandbox checks the edit. The host keeps the results so you can review the run or resume after an interruption.
 
-This experimental controller works with a synthetic site only. It doesn’t edit your repository or publish pull requests.
+The demo uses a synthetic site. An experimental assignment mode also checks GitHub issues and can produce a local patch for a host-approved public stylesheet. It never pushes changes or opens pull requests.
 
 ## Try it offline
 
