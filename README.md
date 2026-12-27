@@ -15,6 +15,8 @@ From the checkout root, use the system Python 3 to explore the CLI and run the t
 /usr/bin/python3 -B -m unittest
 ```
 
+The Controller workflow runs the same offline suite on pull requests targeting `main` and pushes to `main`. Use `./agent ci OWNER/REPO PR` to check the current PR head. Missing, pending or unsuccessful check runs return a nonzero exit code. This reports GitHub check runs only.
+
 ## Run a live trial
 
 Read the [security policy](SECURITY.md) first. You’ll need Docker Sandboxes running with the [pinned Codex kit](workflow.py#L20) cached, SSH agent forwarding disabled, and no global GitHub or OpenAI credentials in Docker Sandboxes.

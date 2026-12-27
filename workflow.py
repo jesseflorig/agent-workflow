@@ -422,13 +422,21 @@ def ci(repo, number):
                          if url.startswith("https://github.com/") else None))
     if head() != sha:
         raise RuntimeError("PR head changed, rerun CI capture")
-    ok = bool(runs) and all(r["status"] == "completed" and r["conclusion"] == "success"
-                            for r in runs)
+    if not runs:
+        outcome = "UNVERIFIED"
+    elif any(r["status"] == "completed" and r["conclusion"] != "success" for r in runs):
+        outcome = "UNSUCCESSFUL"
+    elif any(r["status"] != "completed" for r in runs):
+        outcome = "PENDING"
+    else:
+        outcome = "SUCCESS"
+    ok = outcome == "SUCCESS"
     record = dict(time=now(), repo=repo, pr=number, head=sha, checks=runs,
-                  all_reported_runs_successful=ok)
+                  outcome=outcome, all_reported_runs_successful=ok)
     path = ROOT / ("ci-" + secrets.token_hex(6) + ".json")
     save(path, record)
     print(path, json.dumps(record, indent=2), sep="\n")
+    print(f"CI {outcome} ({len(runs)} reported checks)")
     return 0 if ok else 1
 
 
