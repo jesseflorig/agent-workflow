@@ -28,3 +28,9 @@ Enter a dedicated OpenAI project key at the hidden prompt. **API usage is billed
 When Codex finishes, enter `/exit` to start verification. Use `./agent status` to find the trial ID and `./agent review TRIAL_ID` to inspect the result.
 
 [MIT license](LICENSE)
+
+## Review feedback
+
+Run `./agent sync OWNER/REPO ISSUE` to classify PR comments, submitted reviews and active inline discussions locally. Sync uses simple rules and fixed drafts for supported questions and clarification requests. Other questions need a human answer. No model call or code change occurs.
+
+Review the linked comment and draft before using the displayed `--approve-reply KEY` command. It rechecks GitHub and posts one reply as the signed-in account. If posting is interrupted, check GitHub before taking further action. A pending receipt blocks duplicate attempts.

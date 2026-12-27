@@ -1,4 +1,4 @@
-"""Read GitHub on demand. Never execute feedback or mutate remote state."""
+"""Read GitHub on demand. Posting requires explicit approval of a fresh draft."""
 import fcntl
 import hashlib
 import json
@@ -6,6 +6,7 @@ import re
 import subprocess
 
 import assignment
+import feedback
 
 
 QUERY = """query($owner:String!, $repo:String!, $issue:Int!, $pr:Int!) {
@@ -16,9 +17,9 @@ QUERY = """query($owner:String!, $repo:String!, $issue:Int!, $pr:Int!) {
       number state isDraft headRefName headRefOid baseRefName reviewDecision
       headRepository { nameWithOwner }
       mergeCommit { oid }
-      comments { totalCount }
-      reviews { totalCount }
-      reviewThreads(first:100) { nodes { isResolved } pageInfo { hasNextPage } }
+      comments(last:50) { totalCount pageInfo { hasPreviousPage } nodes { databaseId updatedAt body author { __typename } } }
+      reviews(last:50) { totalCount pageInfo { hasPreviousPage } nodes { state databaseId updatedAt body author { __typename } } }
+      reviewThreads(first:100) { nodes { isResolved isOutdated comments(last:10) { totalCount pageInfo { hasPreviousPage } nodes { databaseId updatedAt body author { __typename } } } } pageInfo { hasNextPage } }
       commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
     }
   }
@@ -67,6 +68,7 @@ def snapshot(w, data, publication, number):
     elif pr["state"] == "CLOSED":
         result["outcome"] = "deferred"
     elif pr["state"] == "OPEN":
+        result["feedback"], result["partial_feedback"] = feedback.collect(data, pr)
         result["outcome"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes_requested"}.get(
             pr["reviewDecision"], "draft" if pr["isDraft"] else "review")
     else:
@@ -83,7 +85,7 @@ def tracked_review(w, repo, number):
     return max(published, key=lambda item: item[1]["time"])
 
 
-def sync_one(w, path, data):
+def sync_one(w, path, data, approval=None):
     if not re.fullmatch("trial-[0-9a-f]{12}", data["worker"]):
         raise w.Halt("Invalid worker identity")
     with (w.ROOT / data["worker"] / "lock").open("a") as lock:
@@ -106,6 +108,7 @@ def sync_one(w, path, data):
         if not pr:
             return "published without a tracked PR"
         result = snapshot(w, data, publication, pr["number"])
+        feedback.handle(w, path, data, result, approval)
         w.save(path.with_name("sync.json"), result)
         unresolved = str(result["unresolved"]) + ("+" if result["partial_threads"] else "")
         local = " (locally deferred)" if data["stage"] == "deferred" else ""
@@ -114,7 +117,9 @@ def sync_one(w, path, data):
                 f"reviews {result['reviews']}, unresolved threads {unresolved}")
 
 
-def run(w, repo=None, number=None):
+def run(w, repo=None, number=None, approval=None):
+    if approval is not None and (not repo or not re.fullmatch("[0-9a-f]{20}", approval)):
+        raise w.Halt("Specify one repository, issue and reply key")
     if (repo is None) != (number is None):
         raise w.Halt("Use sync alone or sync OWNER/REPO ISSUE")
     if repo is not None:
@@ -131,7 +136,7 @@ def run(w, repo=None, number=None):
     for name, issue in sorted(targets):
         try:
             path, data = tracked_review(w, name, issue)
-            status = sync_one(w, path, data)
+            status = sync_one(w, path, data, approval)
         except (w.Halt, RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
             status = "sync failed: " + (str(error) if isinstance(error, w.Halt) else type(error).__name__)
             failed = True

@@ -60,6 +60,56 @@ class Sync(unittest.TestCase):
         self.assertIn("changes_requested", self.output.getvalue())
         self.command.assert_not_called()
 
+    def question(self):
+        self.data["profile"] = "resume-label"
+        w.save(self.record, self.data)
+        node = dict(databaseId=123, updatedAt="today", author={"__typename": "User"},
+                    body="Move PDF to the Resume title instead? private text")
+        self.pr["comments"]["nodes"] = [node, dict(node, author={"__typename": "Bot"})]
+        self.assertEqual(self.cli("sync", self.repo, "4"), 0)
+        item, = json.loads(self.snapshot.read_text())["feedback"]
+        self.assertEqual(item["kind"], "question")
+        self.assertIn("Resume (PDF)", item["reply"])
+        self.assertNotIn("private text", self.snapshot.read_text() + self.output.getvalue())
+        self.command.assert_not_called()
+        return node, item["key"]
+
+    def test_reply_once_after_approval(self):
+        _, key = self.question()
+        self.command.return_value = (0, "")
+        self.command.side_effect = None
+        args = ("sync", self.repo, "4", "--approve-reply", key)
+        self.assertEqual(self.cli(*args), 0)
+        self.assertEqual(self.cli(*args), 1)
+        self.command.assert_called_once()
+        self.assertIn("repos/example/site/issues/9/comments", self.command.call_args.args)
+        self.assertIn("#issuecomment-123", str(self.command.call_args))
+
+    def test_changed_or_incomplete_feedback_blocks_post(self):
+        node, key = self.question()
+        args = ("sync", self.repo, "4", "--approve-reply", key)
+        node["updatedAt"] = "tomorrow"
+        self.assertEqual(self.cli(*args), 1)
+        node["updatedAt"] = "today"
+        self.pr["comments"]["pageInfo"] = dict(hasPreviousPage=True)
+        self.assertEqual(self.cli(*args), 1)
+        self.pr["state"] = "CLOSED"
+        self.assertEqual(self.cli(*args), 1)
+        self.command.assert_not_called()
+
+    def test_inline_reply_targets_thread_root(self):
+        node, _ = self.question()
+        self.pr["comments"]["nodes"] = []
+        self.pr["reviewThreads"]["nodes"][0]["comments"] = dict(
+            nodes=[dict(node, databaseId=22, body="Please update this"), node])
+        self.cli("sync", self.repo, "4")
+        first, second = json.loads(self.snapshot.read_text())["feedback"]
+        self.assertEqual(first["kind"], "revision")
+        self.command.side_effect = None
+        self.command.return_value = (0, "")
+        self.assertEqual(self.cli("sync", self.repo, "4", "--approve-reply", second["key"]), 0)
+        self.assertIn("repos/example/site/pulls/9/comments/22/replies", self.command.call_args.args)
+
     def test_closed_then_reopened(self):
         before = self.record.read_bytes()
         self.pr["state"] = "CLOSED"
