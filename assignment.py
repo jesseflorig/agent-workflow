@@ -155,6 +155,16 @@ def revision_input(w, root, approval, original, revision, receipt):
     return css, dest
 
 
+def check_synced_state(w, record):
+    snapshot = record.with_name("sync.json")
+    if snapshot.exists():
+        state = json.loads(snapshot.read_text())["state"]
+        if state == "CLOSED":
+            raise w.Halt("PR closed without merge. Reopen on GitHub and sync before continuing.")
+        if state == "MERGED":
+            raise w.Halt("PR already merged")
+
+
 def run(w, receipt, dry_run, revision=None):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     if not path.is_file():
@@ -167,7 +177,9 @@ def run(w, receipt, dry_run, revision=None):
         raise w.Halt("Missing reviewed assignment brief")
     with (home / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for _, previous in records(w, receipt["repo"], receipt["issue"]):
+        for record_path, previous in records(w, receipt["repo"], receipt["issue"]):
+            if previous["content_sha256"] == receipt["content_sha256"]:
+                check_synced_state(w, record_path)
             if previous["stage"] == "deferred":
                 raise w.Halt("Review deferred. Use agent restore before continuing.")
         state = json.loads((home / "state.json").read_text())
@@ -327,6 +339,9 @@ def review(w, repo, number):
         publication = record.with_name("publication.json")
         if publication.exists():
             entry["publication"] = json.loads(publication.read_text())
+        snapshot = record.with_name("sync.json")
+        if snapshot.exists():
+            entry["sync"] = json.loads(snapshot.read_text())
         rows.append(entry)
     if not rows:
         raise w.Halt("No local assignments for this issue")

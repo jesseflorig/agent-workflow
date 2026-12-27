@@ -140,6 +140,9 @@ def run(w, args):
             raise w.Halt("Deferred reviews cannot be published")
         if branch == data["branch"] or data.get("review_branch", branch) != branch:
             raise w.Halt("Preview branch mismatch")
+        for record_path, prior in assignment.records(w, repo, number):
+            if prior["content_sha256"] == data["content_sha256"]:
+                assignment.check_synced_state(w, record_path)
         content = evidence(w, path, data)
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
