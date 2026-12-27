@@ -345,43 +345,64 @@ def trial(path, state):
         raise
 
 
-def check_assignment(repo, number, *, public_text=None):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo or number < 1:
-        raise RuntimeError("Expected owner/repo and positive issue number")
+def repository_data(repo, number=None):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo:
+        raise RuntimeError("Expected owner/repo")
     owner, name = repo.split("/")
-    query = """query($owner:String!, $name:String!, $issue:Int!) {
-      repository(owner:$owner, name:$name) {
-        nameWithOwner visibility isArchived
-        defaultBranchRef { name target { oid } }
-        issue(number:$issue) {
+    variables = "$owner:String!, $name:String!"
+    fields = ""
+    args = []
+    if number is not None:
+        variables += ", $issue:Int!"
+        fields = """issue(number:$issue) {
           number state title body updatedAt
           assignees { totalCount }
           closedByPullRequestsReferences { totalCount }
-        }
+        }"""
+        args = ["-F", "issue=" + str(number)]
+    query = """query(%s) {
+      repository(owner:$owner, name:$name) {
+        nameWithOwner visibility isArchived
+        defaultBranchRef { name target { oid } }
+        %s
       }
-    }"""
+    }""" % (variables, fields)
     response = json.loads(require("gh", "api", "graphql", "--hostname", "github.com",
                                   "-f", "query=" + query, "-f", "owner=" + owner,
-                                  "-f", "name=" + name, "-F", "issue=" + str(number)))
+                                  "-f", "name=" + name, *args))
     data = response["data"]["repository"]
     if not data or data["nameWithOwner"].lower() != repo.lower():
         raise Halt("Repository unavailable or renamed")
     if data["isArchived"]:
         raise Halt("Repository archived. Choose an active repository.")
-    branch, issue = data["defaultBranchRef"], data["issue"]
+    branch = data["defaultBranchRef"]
     if not branch or not re.fullmatch("[0-9a-f]{40}", branch["target"]["oid"]):
         raise Halt("Default branch commit unavailable")
+    return dict(repo=data["nameWithOwner"], visibility=data["visibility"],
+                branch=branch["name"], base=branch["target"]["oid"]), data.get("issue")
+
+
+def check_repository(repo):
+    receipt, _ = repository_data(repo)
+    if receipt["visibility"] != "PUBLIC":
+        raise Halt("Expected a public repository")
+    return receipt
+
+
+def check_assignment(repo, number, *, public_text=None):
+    if number < 1:
+        raise RuntimeError("Expected a positive issue number")
+    receipt, issue = repository_data(repo, number)
     if not issue or issue["number"] != number or issue["state"] != "OPEN":
         raise Halt("Expected an open issue")
     if issue["assignees"]["totalCount"] or issue["closedByPullRequestsReferences"]["totalCount"]:
         raise Halt("Issue assigned or linked to a closing PR")
     # Keep private issue text out of logs and receipts. Recheck before assignment.
     digest = hashlib.sha256(json.dumps([issue["title"], issue["body"]]).encode()).hexdigest()
-    if public_text is not None and data["visibility"] == "PUBLIC":
+    if public_text is not None and receipt["visibility"] == "PUBLIC":
         public_text.update(title=issue["title"], body=issue["body"])
-    return dict(time=now(), repo=data["nameWithOwner"], visibility=data["visibility"],
-                   issue=number, updated=issue["updatedAt"], content_sha256=digest,
-                   branch=branch["name"], base=branch["target"]["oid"], stage="preview")
+    return dict(receipt, time=now(), issue=number, updated=issue["updatedAt"],
+                content_sha256=digest, stage="preview")
 
 
 def assign(repo, number, dry_run, revision=None, retry=False, resume=False, local_only=False):
@@ -690,10 +711,12 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
+    configure = sub.add_parser("configure", help="Approve a repository default without assigning an issue")
+    configure.add_argument("repo")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
     assignment.add_argument("repo")
-    assignment.add_argument("number", type=int)
+    assignment.add_argument("number", type=int, nargs="?")
     mode = assignment.add_mutually_exclusive_group()
     mode.add_argument("--configure-default", action="store_true",
                       help="Review and save a repository default without starting work")
@@ -728,6 +751,8 @@ def main():
     check.add_argument("repo")
     check.add_argument("number", type=int)
     args = parser.parse_args()
+    if args.action == "assign" and args.number is None and not args.configure_default:
+        assignment.error("an issue number is required for assignment")
     if args.action == "auth":
         return host_auth(args.operation)
     ROOT.mkdir(mode=0o700, exist_ok=True)
@@ -738,20 +763,23 @@ def main():
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
+    if args.action == "configure" or (args.action == "assign" and args.configure_default):
+        if args.action == "assign" and (args.dry_run or args.local_only):
+            raise Halt("Configuration cannot use --dry-run or --local-only")
+        if not sys.stdin.isatty():
+            raise Halt("Configure defaults in an interactive terminal")
+        import assignment as tasks
+        try:
+            return tasks.guided(sys.modules[__name__], check_repository(args.repo), False, configure=True)
+        except EOFError:
+            raise Halt("Configuration cancelled") from None
     if args.action == "assign":
-        if args.configure_default or args.prepare or args.approve_draft is not None:
+        if args.prepare or args.approve_draft is not None:
             if args.dry_run or args.local_only:
                 raise Halt("Preparation and approval cannot use --dry-run or --local-only")
             import assignment as tasks
             host = sys.modules[__name__]
             receipt = check_assignment(args.repo, args.number)
-            if args.configure_default:
-                if not sys.stdin.isatty():
-                    raise Halt("Configure defaults in an interactive terminal")
-                try:
-                    return tasks.guided(host, receipt, False, configure=True)
-                except EOFError:
-                    raise Halt("Configuration cancelled") from None
             if args.prepare:
                 return tasks.draft(host, receipt, *args.prepare)
             return tasks.approve_draft(host, receipt, args.approve_draft)

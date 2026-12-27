@@ -45,7 +45,10 @@ class DefaultProfile(unittest.TestCase):
             return dict(self.receipt, issue=number)
 
         enter(patch.object(w, "check_assignment", side_effect=check))
-        self.argv = ["agent", "assign", "example/site", "1", "--configure-default"]
+        self.argv = ["agent", "configure", "example/site"]
+        repo = dict(nameWithOwner="example/site", visibility="PUBLIC", isArchived=False,
+                    defaultBranchRef=dict(name="main", target=dict(oid="a"*40)))
+        api = enter(patch.object(w, "require", return_value=json.dumps(dict(data=dict(repository=repo)))))
         enter(patch.object(sys, "argv", self.argv))
         answers = ["", *self.files, "", "append", "settings", "Only settings", "Config", "approve"]
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers):
@@ -55,7 +58,10 @@ class DefaultProfile(unittest.TestCase):
         self.profile = default_profile.location(w, "example/site")
         self.approval = self.root / "approvals" / (self.digest + ".json")
         self.assertFalse(self.approval.exists())
-        self.argv[3:] = ["2"]
+        self.assertEqual(api.call_count, 2)
+        self.assertNotIn("issue", str(api.call_args_list))
+        w.check_assignment.assert_not_called()
+        self.argv[1:] = ["assign", "example/site", "2"]
         self.receipt["base"] = "b"*40
         enter(patch("builtins.input", side_effect=AssertionError))
         enter(patch("sys.stdin.isatty", return_value=False))
@@ -139,3 +145,18 @@ class DefaultProfile(unittest.TestCase):
         with self.assertRaisesRegex(w.Halt, "removed"):
             w.main()
         self.model.assert_called_once()
+
+    def test_alias_without_number(self):
+        self.argv[3:] = ["--configure-default"]
+        with patch("sys.stdin.isatty", return_value=True), patch.object(assignment, "guided") as guided:
+            w.main()
+        guided.assert_called_once()
+        self.assertNotIn("issue", guided.call_args.args[1])
+        w.check_assignment.assert_not_called()
+
+    def test_assign_still_requires_number(self):
+        self.argv.pop()
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            w.main()
+        self.assertEqual(error.exception.code, 2)
+        w.check_assignment.assert_not_called()

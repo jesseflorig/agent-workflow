@@ -22,7 +22,8 @@ def configure(w, receipt, data):
     print("Public issue text and scoped source go to a paid tool-free model. Verified edits can publish.")
     if input("Type approve to save this repository default: ") != "approve":
         raise w.Halt("Configuration cancelled")
-    assignment.matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), data)
+    if w.check_repository(receipt["repo"]) != receipt:
+        raise w.Halt("Repository changed during configuration. Review the new base.")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with path.open("x") as stream:

@@ -23,6 +23,10 @@ def matching(w, receipt, approval):
     if receipt["visibility"] != "PUBLIC" or any(
             receipt[k] != approval.get(k) for k in FIELDS):
         raise w.Halt("Live assignment requires a matching public issue and base approval")
+    return worker_home(w, approval)
+
+
+def worker_home(w, approval):
     name = approval["worker"]
     if not re.fullmatch("trial-[0-9a-f]{12}", name):
         raise w.Halt("Invalid worker")
@@ -400,7 +404,7 @@ def review(w, repo, number):
 def pinned(w, receipt, file, check):
     if receipt["visibility"] != "PUBLIC":
         raise w.Halt("Expected a public repository")
-    data = {key: receipt[key] for key in FIELDS}
+    data = {key: receipt[key] for key in FIELDS if key in receipt}
     data.update(file=file, check=check)
     filename(data)
     task_spec.verifier_path(w, data, file)
@@ -438,10 +442,10 @@ def approve_draft(w, receipt, key):
     print("Approved locally. No worker started.")
 
 
-def validate_draft(w, receipt, data):
+def validate_draft(w, receipt, data, *, configure=False):
     if not isinstance(data, dict) or not isinstance(data.get("worker"), str):
         raise w.Halt("Invalid assignment draft")
-    home = matching(w, receipt, data)
+    home = worker_home(w, data) if configure else matching(w, receipt, data)
     if not isinstance(data.get("brief"), str) or not data["brief"].strip():
         raise w.Halt("Missing reviewed assignment brief")
     check_trial(w, home)
@@ -478,7 +482,7 @@ def guided(w, receipt, local_only, *, configure=False):
         workers.append(home.name)
     if not workers:
         raise w.Halt("Complete a scoped trial first")
-    print("Preparing", receipt["repo"], receipt["issue"], "at", receipt["base"])
+    print("Preparing", receipt["repo"], "at", receipt["base"])
     print("Passed scoped trials:", ", ".join(workers))
     worker = input("Worker ID [" + workers[0] + "]: ").strip() or workers[0]
     if worker not in workers:
@@ -500,7 +504,7 @@ def guided(w, receipt, local_only, *, configure=False):
         data["title"] = input("PR title: ").strip()
         data["summary"] = input("PR summary: ").strip()
     data["context"] = input("Reviewed project context: ").strip()
-    validate_draft(w, receipt, data)
+    validate_draft(w, receipt, data, configure=configure)
     if configure:
         import default_profile
         return default_profile.configure(w, receipt, data)

@@ -47,7 +47,7 @@ the issue. Review the preview and patch before merging.
 Move the profile outside the profiles directory to disable it for new work.
 This does not cancel running jobs or revoke separate manual approvals.
 Review any pending publication separately. To change the default, move the
-old profile aside and run `--configure-default` again.
+old profile aside and run `./agent configure OWNER/REPO` again.
 
 ## Reporting a problem
 
