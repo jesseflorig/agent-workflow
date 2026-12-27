@@ -152,9 +152,17 @@ class Trials(unittest.TestCase):
         sha = 'a' * 40
         good = json.dumps(dict(head_sha=sha, status='completed', conclusion='success',
                                name='test', html_url='https://github.com/x/y?private'))
-        for data, code in [('',1), (good,0), (good.replace('success','failure'),1)]:
-            with patch.object(w,'require',side_effect=[sha,data,sha]):
+        pending = json.dumps(dict(json.loads(good), status='in_progress', conclusion=None))
+        failed = good.replace('success', 'failure')
+        for data, code, expected in [('', 1, 'UNVERIFIED'), (good, 0, 'SUCCESS'),
+                                     (failed, 1, 'UNSUCCESSFUL'), (pending, 1, 'PENDING'),
+                                     (pending + '\n' + failed, 1, 'UNSUCCESSFUL')]:
+            with patch.object(w, 'require', side_effect=[sha, data, sha]), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(w.ci('x/y', 2), code)
+                self.assertIn('CI ' + expected, out.getvalue())
+                record = json.loads(Path(out.getvalue().splitlines()[0]).read_text())
+                self.assertEqual(record['outcome'], expected)
+                self.assertEqual(record['all_reported_runs_successful'], code == 0)
         for record in self.root.glob('ci-*'):
             self.assertNotIn('private', record.read_text())
         with patch.object(w,'require',side_effect=[sha,good,'b'*40]):
