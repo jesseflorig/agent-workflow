@@ -90,6 +90,24 @@ class Sync(unittest.TestCase):
         self.assertIn("repos/example/site/issues/9/comments", self.command.call_args.args)
         self.assertIn("#issuecomment-123", str(self.command.call_args))
 
+    def test_posted_reply_survives_close_and_reopen(self):
+        node, key = self.question()
+        self.command.side_effect = None
+        self.command.return_value = (0, "")
+        self.assertEqual(self.cli("sync", self.repo, "4", "--approve-reply", key), 0)
+        self.pr["state"] = "CLOSED"
+        self.assertEqual(self.cli("sync"), 0)
+        self.pr["state"] = "OPEN"
+        with patch("reply_model.generate") as generate:
+            self.assertEqual(self.cli("sync", self.repo, "4", "--draft-reply", "issuecomment-123"), 0)
+            generate.assert_not_called()
+        self.assertIn("Reply posted", self.output.getvalue())
+        self.assertEqual(self.cli("sync", self.repo, "4", "--approve-reply", key), 1)
+        self.command.assert_called_once()
+        node["updatedAt"] = "tomorrow"
+        self.assertEqual(self.cli("sync"), 0)
+        self.assertNotIn("key", json.loads(self.snapshot.read_text())["feedback"][0])
+
     def test_superseded_model_draft_requires_fresh_approval(self):
         _, key = self.question()
         with patch("reply_model.DRAFT_VERSION", 999), patch("reply_model.generate") as generate:

@@ -54,6 +54,9 @@ def collect(data, pr):
 def handle(w, path, data, result, approval, draft=None):
     sent_path = path.with_name("replies.json")
     sent = json.loads(sent_path.read_text()) if sent_path.exists() else {}
+    # sync.json is replaced even when closed PRs have no feedback.
+    index = path.with_name("reply-bindings.json")
+    bindings = json.loads(index.read_text()) if index.exists() else {}
     eligible = (result["state"] == result["issue_state"] == "OPEN" and data["stage"] == "review")
     items = result.get("feedback", []) if eligible else []
     previous = path.with_name("sync.json")
@@ -67,6 +70,9 @@ def handle(w, path, data, result, approval, draft=None):
         text = item.pop("_text")
         binding = item["binding"]
         if not eligible:
+            continue
+        if bindings.get(binding) in sent:
+            item["key"] = bindings[binding]
             continue
         if binding in cached and cached[binding].get("key") in sent:
             item.update(cached[binding])
@@ -94,6 +100,8 @@ def handle(w, path, data, result, approval, draft=None):
             endpoint = f"repos/{repo}/issues/{number}/comments"
             body = f"[In reply to this comment](https://github.com/{repo}/pull/{number}#{anchor})\n\n" + body
         # Reserve before POST so a lost response cannot cause a duplicate.
+        bindings[item["binding"]] = approval
+        w.save(index, bindings)
         sent[approval] = "pending"
         w.save(sent_path, sent)
         w.require("gh", "api", "--hostname", "github.com", "--method", "POST", endpoint,
