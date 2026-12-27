@@ -514,13 +514,13 @@ class Trials(unittest.TestCase):
                                updatedAt='2026-12-26T00:00:00Z', assignees=dict(totalCount=0),
                                closedByPullRequestsReferences=dict(totalCount=0)))
 
-    def test_plan_host_only(self):
+    def test_assign_host_only(self):
         data = self.issue_data()
         with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))) as call:
-            self.cli('plan', 'example/site', '2')
+            self.cli('assign', '--dry-run', 'example/site', '2')
             self.assertEqual(call.call_count, 1)
             self.assertEqual(call.call_args.args[:3], ('gh', 'api', 'graphql'))
-        path, = self.root.glob('plan-*.json')
+        path, = self.root.glob('assignment-preview-*.json')
         receipt = json.loads(path.read_text())
         self.assertEqual(receipt['base'], 'a'*40)
         self.assertEqual(receipt['visibility'], 'PRIVATE')
@@ -528,25 +528,44 @@ class Trials(unittest.TestCase):
         self.assertNotIn('private', path.read_text() + w.sys.stdout.getvalue())
         self.assertFalse(self.calls)
 
-    def test_plan_refuses_conflicts(self):
+    def test_assign_refuses_conflicts(self):
         for field in ('assignees', 'closedByPullRequestsReferences', 'state'):
             data = self.issue_data()
             data['issue'][field] = 'CLOSED' if field == 'state' else dict(totalCount=1)
             with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))):
                 with self.assertRaises(w.Halt):
-                    self.cli('plan', 'example/site', '2')
+                    self.cli('assign', '--dry-run', 'example/site', '2')
         self.assertFalse(list(self.root.iterdir()))
 
-    def test_plan_rejects_invalid_input_before_request(self):
+    def test_assign_rejects_invalid_input_before_request(self):
         for repo, number in [('x/..', '1'), ('--help', '1'), ('example/site', '0')]:
             with self.assertRaises(RuntimeError):
-                self.cli('plan', '--', repo, number)
+                self.cli('assign', '--dry-run', '--', repo, number)
         self.assertFalse(self.calls)
 
-    def test_plan_rejects_archived_repository(self):
+    def test_assign_rejects_archived_repository(self):
         data = self.issue_data()
         data['isArchived'] = True
         with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))):
             with self.assertRaisesRegex(w.Halt, 'Repository archived'):
-                self.cli('plan', 'example/site', '2')
+                self.cli('assign', '--dry-run', 'example/site', '2')
         self.assertFalse(list(self.root.iterdir()))
+
+    def test_assign_live_checks_eligibility_and_stops_before_execution(self):
+        data = self.issue_data()
+        for state, reason in [('CLOSED', 'open issue'), ('OPEN', 'Live assignment')]:
+            data['issue']['state'] = state
+            with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))) as call:
+                with self.assertRaisesRegex(w.Halt, reason):
+                    self.cli('assign', 'example/site', '2')
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_args.args[:3], ('gh', 'api', 'graphql'))
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertFalse(self.calls)
+
+    def test_no_standalone_intake_commands(self):
+        for command in ('plan', 'preflight'):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.cli(command, 'example/site', '2')
+            self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.calls)
