@@ -78,3 +78,64 @@ class Contract(unittest.TestCase):
             self.assertEqual(spec.historical(path, data.copy())["file"], "example.ini")
             (path.parent/"copy.ini").write_bytes(self.source)
             self.assertNotIn("file", spec.historical(path, data.copy()))
+
+
+class Draft(unittest.TestCase):
+    def setUp(self):
+        import json
+        import sys
+        from contextlib import ExitStack
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(w, "ROOT", self.root))
+        self.receipt = dict(repo="example/settings", issue=1, visibility="PUBLIC",
+                            base="a"*40, branch="main", content_sha256="b"*64)
+        stack.enter_context(patch.object(w, "check_assignment", return_value=self.receipt))
+        stack.enter_context(patch.object(w, "sbx", side_effect=AssertionError))
+        stack.enter_context(patch.object(assignment, "run", side_effect=AssertionError))
+        self.files = {"sample.ini": b"old", "checks/test.py": b"raise Exception()"}
+        self.read = stack.enter_context(patch.object(
+            assignment, "read_file", side_effect=lambda *args: self.files[args[-1]]))
+        self.argv = ["agent", "assign", "example/settings", "1"]
+        stack.enter_context(patch.object(sys, "argv", self.argv))
+        self.argv.extend(["--prepare", *self.files])
+        w.main()
+        self.path = next(self.root.glob("assignment-draft-*.json"))
+        self.data = json.loads(self.path.read_text())
+        self.argv[4:] = ["--approve-draft", self.path.stem.split("-")[-1]]
+        self.target = self.root / "approvals" / ("b"*64 + ".json")
+        worker = "trial-" + "c"*12
+        (self.root / worker).mkdir()
+        w.save(self.root / worker / "state.json", dict(stage="passed", scoped_key=True))
+        self.complete = dict(self.data, worker=worker, title="Change version", summary="Update",
+                             context="Settings", profile="version", brief="Update the value",
+                             mode="replace", before="old", after="new")
+
+    def test_prepare_then_approve_once(self):
+        import json
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.data["source_bytes"], 3)
+        self.assertEqual(self.data["check_sha256"], spec.digest(self.files["checks/test.py"]))
+        w.save(self.path, self.complete)
+        w.main()
+        w.save(self.path, dict(self.complete, brief="Changed"))
+        with self.assertRaises(w.Halt):
+            w.main()
+        self.assertEqual(json.loads(self.target.read_text()), self.complete)
+
+    def test_reject_incomplete_stale_or_invalid(self):
+        for changes in (dict(worker=""), dict(base="d"*40), dict(content_sha256="e"*64),
+                        dict(before="missing"), dict(check_sha256="0"*64), dict(source_sha256="0"*64)):
+            w.save(self.path, dict(self.complete, **changes))
+            with self.assertRaises(w.Halt):
+                w.main()
+            self.assertFalse(self.target.exists())
+
+    def test_reject_private_and_unsafe_before_fetch(self):
+        self.read.reset_mock()
+        with self.assertRaises(w.Halt):
+            assignment.draft(w, dict(self.receipt, visibility="PRIVATE"), *self.files)
+        with self.assertRaises(w.Halt):
+            assignment.draft(w, self.receipt, "sample.ini", "../check.py")
+        self.read.assert_not_called()

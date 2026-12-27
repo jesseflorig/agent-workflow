@@ -4,9 +4,11 @@ import difflib
 import fcntl
 import hashlib
 import json
+import os
 import re
 import secrets
 import subprocess
+import tempfile
 
 import task_spec
 from task_spec import filename
@@ -177,6 +179,12 @@ def retry_history(w, dest, receipt, approval):
     return [*history, previous]
 
 
+def check_trial(w, home):
+    state = json.loads((home / "state.json").read_text())
+    if state["stage"] != "passed" or not state.get("scoped_key"):
+        raise w.Halt("Expected a passed scoped trial")
+
+
 def run(w, receipt, dry_run, revision=None, retry=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     if not path.is_file():
@@ -194,9 +202,7 @@ def run(w, receipt, dry_run, revision=None, retry=False):
                 check_synced_state(w, record_path)
             if previous["stage"] == "deferred":
                 raise w.Halt("Review deferred. Use agent restore before continuing.")
-        state = json.loads((home / "state.json").read_text())
-        if state["stage"] != "passed" or not state.get("scoped_key"):
-            raise w.Halt("Expected a passed scoped trial")
+        check_trial(w, home)
         history = home / "lifecycle.json"
         if history.exists() and any(e["stage"] == "closing" for e in json.loads(history.read_text())):
             raise w.Halt("Worker retired")
@@ -363,3 +369,56 @@ def review(w, repo, number):
         raise w.Halt("No local assignments for this issue")
     print(json.dumps(sorted(rows, key=lambda row: row["time"]), indent=2))
     return 0
+
+
+def draft(w, receipt, file, check):
+    if receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository")
+    data = {key: receipt[key] for key in FIELDS}
+    data.update(file=file, check=check)
+    filename(data)
+    task_spec.verifier_path(w, data, file)
+    for path, key in ((file, "source"), (check, "check")):
+        blob = read_file(w, receipt["repo"], receipt["base"], path)
+        if not 0 < len(blob) <= 32768 or b"\0" in blob:
+            raise w.Halt("Expected nonempty text files up to 32 KiB")
+        blob.decode()
+        data[key + "_sha256"] = task_spec.digest(blob)
+        if key == "source":
+            data["source_bytes"] = len(blob)
+    data.update(worker="", profile="", mode="", brief="", title="", summary="", context="", check_args=[])
+    key = secrets.token_hex(6)
+    path = w.ROOT / f"assignment-draft-{key}.json"
+    w.save(path, data)
+    print("Review and complete", path)
+    print("Choose append or replace. For replace add before and after strings.")
+    print("After review run ./agent assign", receipt["repo"], receipt["issue"], "--approve-draft", key)
+
+
+def approve_draft(w, receipt, key):
+    if not re.fullmatch("[0-9a-f]{12}", key):
+        raise w.Halt("Invalid draft ID")
+    path = w.ROOT / f"assignment-draft-{key}.json"
+    if path.is_symlink() or not path.is_file():
+        raise w.Halt("Expected a local assignment draft")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("worker"), str):
+        raise w.Halt("Invalid assignment draft")
+    home = matching(w, receipt, data)
+    if not isinstance(data.get("brief"), str) or not data["brief"].strip():
+        raise w.Halt("Missing reviewed assignment brief")
+    check_trial(w, home)
+    task_spec.prepare(w, data, read_file)
+    task_spec.fragment(w, source(w, data), data)
+    directory = w.ROOT / "approvals"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    target = directory / (receipt["content_sha256"] + ".json")
+    # Publish the validated snapshot atomically without replacing prior approval.
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w") as tmp:
+        json.dump(data, tmp, indent=2)
+        tmp.flush()
+        try:
+            os.link(tmp.name, target)
+        except FileExistsError:
+            raise w.Halt("Approval already exists. Review it before proceeding.") from None
+    print("Approved locally. No worker started.")

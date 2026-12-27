@@ -693,6 +693,10 @@ def main():
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
     mode = assignment.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", nargs=2, metavar=("FILE", "CHECK"),
+                      help="Pin a public source and verifier in an unapproved local draft")
+    mode.add_argument("--approve-draft", metavar="ID",
+                      help="Revalidate and save a reviewed local draft without starting work")
     mode.add_argument("--resume", action="store_true",
                       help="Publish an existing verified assignment without another model call")
     mode.add_argument("--retry", action="store_true",
@@ -731,6 +735,15 @@ def main():
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
     if args.action == "assign":
+        if args.prepare or args.approve_draft is not None:
+            if args.dry_run or args.local_only:
+                raise Halt("Preparation and approval cannot use --dry-run or --local-only")
+            import assignment as tasks
+            host = sys.modules[__name__]
+            receipt = check_assignment(args.repo, args.number)
+            if args.prepare:
+                return tasks.draft(host, receipt, *args.prepare)
+            return tasks.approve_draft(host, receipt, args.approve_draft)
         if args.resume and args.local_only:
             raise Halt("--resume publishes an existing review and cannot use --local-only")
         return assign(args.repo, args.number, args.dry_run, retry=args.retry,

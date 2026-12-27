@@ -30,6 +30,13 @@ def historical(path, data):
     return data
 
 
+def verifier_path(w, approval, file):
+    script = approval.get("check", "")
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py", script) or script.lower() == file.lower():
+        raise w.Halt("Invalid project verifier path")
+    return script
+
+
 def prepare(w, approval, read_file):
     if approval.get("mode") not in ("append", "replace"):
         raise w.Halt("A reviewed file scope and pinned project verifier are required")
@@ -47,9 +54,7 @@ def prepare(w, approval, read_file):
                                or not report["expected"] or not isinstance(report.get("summary"), str)
                                or not report["summary"].isprintable() or len(report["summary"]) > 1000):
         raise w.Halt("Invalid reviewed report")
-    script = approval.get("check", "")
-    if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py", script) or script.lower() == file.lower():
-        raise w.Halt("Invalid project verifier path")
+    script = verifier_path(w, approval, file)
     args = approval.get("check_args", [])
     if not isinstance(args, list) or len(args) > 12 or not all(
             isinstance(v, str) and v.isprintable() and len(v) <= 512 for v in args):
