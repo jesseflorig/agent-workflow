@@ -1,7 +1,8 @@
-"""Host-only publication of a reviewed single-file commit to a preview branch."""
+"""Host-only publication of a verified commit to a preview branch."""
 import fcntl
 import hashlib
 import json
+import identities
 import re
 import time
 from pathlib import Path
@@ -9,6 +10,8 @@ from types import SimpleNamespace
 
 import assignment
 import task_spec
+import repository
+import pr_description
 
 
 def evidence(w, path, data):
@@ -20,10 +23,20 @@ def evidence(w, path, data):
                        ("worker", "file", "profile", "title", "summary", "report"))):
             raise w.Halt("Publication approval changed")
     verifier = data["verifier"]
-    if not re.fullmatch("peer-[0-9a-f]{12}", verifier):
+    if not (identities.PEER.fullmatch(verifier) or identities.VERIFY.fullmatch(verifier)):
         raise w.Halt("Invalid verifier identity")
     proof = json.loads((w.ROOT / data["worker"] / verifier / "result.json").read_text())
-    content = path.with_name(assignment.filename(data)).read_bytes()
+    if repository.wide(data):
+        if (not data.get("contract") or not repository.wide(approval)
+                or not re.fullmatch("[0-9a-f]{40}", data.get("tree", ""))
+                or proof.get("tree") != data["tree"]):
+            raise w.Halt("Unverified repository tree")
+        if "pr_details" in data or "description" in proof:
+            if proof.get("description") != task_spec.fingerprint(data.get("pr_details")):
+                raise w.Halt("PR description differs from the verified assignment")
+        content = path.with_name("candidate.patch").read_bytes()
+    else:
+        content = path.with_name(assignment.filename(data)).read_bytes()
     digest = hashlib.sha256(content).hexdigest()
     if (proof["stage"] != "passed" or proof["peer"] != verifier
             or proof["worker"] != data["worker"] or proof["candidate"] != digest
@@ -37,7 +50,6 @@ def evidence(w, path, data):
 
 def check_checkout(w, git, data, branch, head, content):
     repo = data["repo"]
-    file = assignment.filename(data)
     urls = {f"git@github.com:{repo}", f"https://github.com/{repo}"}
     destination = git("remote", "get-url", "--push", "--all", "origin")
     if destination.removesuffix(".git") not in urls:
@@ -50,6 +62,12 @@ def check_checkout(w, git, data, branch, head, content):
         raise w.Halt("Expected one commit on the reviewed input")
     # Check both the revision delta and the complete change from the approved base.
     git("merge-base", "--is-ancestor", data["base"], head)
+    if repository.wide(data):
+        if git("rev-parse", head + "^{tree}") != data["tree"]:
+            raise w.Halt("Commit differs from the independently verified tree")
+        git("diff", "--check", data["base"], head)
+        return destination
+    file = assignment.filename(data)
     for start in {parent, data["base"]}:
         delta = git("diff-tree", "--no-commit-id", "--raw", "-r", "--no-renames", start, head)
         if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M\t" + re.escape(file), delta):
@@ -123,6 +141,8 @@ def draft_text(data, head, url):
     details = data.get("summary", "Verified the requested change.")
     if data.get("report_passed"):
         details += "\n\n" + data["report"]["summary"]
+    if repository.wide(data):
+        return pr_description.render(data, head, url)
     body = (f"Refs #{data['issue']}\n\n{details}\n\n"
             f"Only `{assignment.filename(data)}` changed. The committed file matches the independent "
             f"verifier digest and passed `git diff --check`.\n\n[Vercel preview for `{head[:12]}`]({url})")
@@ -184,29 +204,40 @@ def prepare(w, args, data, content):
     if (git(args.checkout, "symbolic-ref", "--short", "HEAD") != args.branch
             or git(args.checkout, "status", "--porcelain", "--untracked-files=all")):
         raise w.Halt("Expected a clean assignment worktree")
-    file = assignment.filename(data)
-    target = args.checkout / file
-    if target.is_symlink() or not target.is_file():
-        raise w.Halt("Expected a regular assignment file")
     name = git(controller, "config", "user.name")
     email = git(controller, "config", "user.email")
     if not email.endswith("@users.noreply.github.com"):
         raise w.Halt("Configure a GitHub noreply email in the controller checkout")
-    target.write_bytes(content)
     title, _ = draft_text(data, head, "")
-    git(args.checkout, "-c", "user.name=" + name, "-c", "user.email=" + email,
-        "commit", "-m", title, "--", file)
+    commit = ("-c", "user.name=" + name, "-c", "user.email=" + email, "commit", "-m", title)
+    if repository.wide(data):
+        patch = args.checkout.parent / "candidate.patch"
+        if patch.is_symlink() or patch.read_bytes() != content:
+            raise w.Halt("Saved patch changed")
+        git(args.checkout, "apply", "--index", "--whitespace=error", "--", str(patch))
+        if git(args.checkout, "write-tree") != data["tree"]:
+            raise w.Halt("Staged tree differs from the verified candidate")
+        git(args.checkout, *commit)
+    else:
+        file = assignment.filename(data)
+        target = args.checkout / file
+        if target.is_symlink() or not target.is_file():
+            raise w.Halt("Expected a regular assignment file")
+        target.write_bytes(content)
+        git(args.checkout, *commit, "--", file)
     return git(args.checkout, "rev-parse", "HEAD")
 
 
 def run(w, args, expected_review=None):
+    import default_profile
     repo, number, branch, head = args.repo, args.number, args.branch, args.head
+    default_profile.require_enabled(w, repo)
     assignment.validate_preview(w, number, branch, head)
     path, data = assignment.latest_review(w, repo, number)
     if expected_review and expected_review != (path, data):
         raise w.Halt("Assignment changed before publication")
     worker = data["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+    if not identities.worker(worker):
         raise w.Halt("Invalid review worker")
     with (w.ROOT / worker / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -223,6 +254,9 @@ def run(w, args, expected_review=None):
         data = dict(data, report_passed=report_passed(path, data))
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
+        if repository.wide(data):
+            if default_profile.repository_worker(w, current) != worker:
+                raise w.Halt("Repository trust changed before publication")
 
         def git(*cmd):
             return w.require("git", "-C", str(args.checkout.resolve()), *cmd)
@@ -260,6 +294,12 @@ def run(w, args, expected_review=None):
             print("Would reuse " + existing["url"] if existing else "Would create draft after preview success")
             return 0
         if tip != head:
+            default_profile.require_enabled(w, repo)
+            if repository.wide(data):
+                current = w.check_assignment(repo, number)
+                assignment.matching(w, current, data)
+                if default_profile.repository_worker(w, current) != worker:
+                    raise w.Halt("Repository trust changed before push")
             git("push", "--no-follow-tags", "--recurse-submodules=no", destination, head + ":" + ref)
             if remote() != head:
                 raise w.Halt("Remote commit unconfirmed after push")
@@ -289,6 +329,7 @@ def run(w, args, expected_review=None):
         assignment.matching(w, w.check_assignment(repo, number), data)
         if remote() != head:
             raise w.Halt("Remote head changed before draft creation")
+        default_profile.require_enabled(w, repo)
         record["pr"] = ensure_draft(w, data, branch, head, record["preview"]["url"], expected)
         w.save(receipt, record)
         print("Draft PR", record["pr"]["url"])

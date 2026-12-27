@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
-import secrets
+import identities
 
 # Print only the response status, never headers, response bodies or credentials.
 MODELS = """
@@ -64,7 +64,7 @@ def run(w, home, state):
         expected = w.DOWNLOAD
     if original["index.html"] != expected:
         raise w.Halt("Primary fixture differs from verified result")
-    peer = "peer-" + secrets.token_hex(6)
+    peer = identities.isolation(worker)
     root = home / peer
     root.mkdir()
     (root / "marker").write_text("synthetic")

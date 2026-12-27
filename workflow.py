@@ -7,6 +7,7 @@ import hashlib
 import getpass
 import warnings
 import json
+import identities
 import os
 import time
 from pathlib import Path
@@ -184,7 +185,7 @@ def check_scope(name, verifier=False):
 
 
 def authorize_worker(name):
-    if not re.fullmatch(r"trial-[0-9a-f]{12}", name):
+    if not identities.worker(name):
         raise Halt("Invalid worker identity")
     check_scope(name)
     if openai_entry(name):
@@ -336,6 +337,8 @@ def trial(path, state):
         passed = rc == 0 and candidate["index.html"] == expected
         stage = "passed" if passed else ("exhausted" if state["attempts"] >= 3 else "correction")
         record(stage, test_exit=rc, exact=candidate["index.html"] == expected)
+        if passed:
+            retire_verifier(home, verifier, path, state)
         return 0 if passed else 1
     except (KeyboardInterrupt, RuntimeError, subprocess.TimeoutExpired, OSError) as error:
         record("paused", during=state["stage"], reason=type(error).__name__)
@@ -345,48 +348,90 @@ def trial(path, state):
         raise
 
 
-def check_assignment(repo, number):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo or number < 1:
-        raise RuntimeError("Expected owner/repo and positive issue number")
+def resolve_repo(repo):
+    if "/" in repo:
+        return repo
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or ".." in repo or repo == "." or repo.startswith("-"):
+        raise RuntimeError("Expected REPO or OWNER/REPO")
+    login = require("gh", "api", "--hostname", "github.com", "user", "--jq", ".login // empty")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", login):
+        raise Halt("Cannot determine the GitHub account. Specify OWNER/REPO.")
+    return f"{login}/{repo}"
+
+
+def validate_repo(repo):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo:
+        raise RuntimeError("Expected owner/repo")
+    if repo.endswith("/."):
+        raise RuntimeError("Expected owner/repo")
+
+
+def repository_data(repo, number=None):
+    validate_repo(repo)
     owner, name = repo.split("/")
-    query = """query($owner:String!, $name:String!, $issue:Int!) {
-      repository(owner:$owner, name:$name) {
-        nameWithOwner visibility isArchived
-        defaultBranchRef { name target { oid } }
-        issue(number:$issue) {
+    variables = "$owner:String!, $name:String!"
+    fields = ""
+    args = []
+    if number is not None:
+        variables += ", $issue:Int!"
+        fields = """issue(number:$issue) {
           number state title body updatedAt
           assignees { totalCount }
           closedByPullRequestsReferences { totalCount }
-        }
+        }"""
+        args = ["-F", "issue=" + str(number)]
+    query = """query(%s) {
+      repository(owner:$owner, name:$name) {
+        id nameWithOwner visibility isArchived
+        defaultBranchRef { name target { oid } }
+        %s
       }
-    }"""
+    }""" % (variables, fields)
     response = json.loads(require("gh", "api", "graphql", "--hostname", "github.com",
                                   "-f", "query=" + query, "-f", "owner=" + owner,
-                                  "-f", "name=" + name, "-F", "issue=" + str(number)))
+                                  "-f", "name=" + name, *args))
     data = response["data"]["repository"]
     if not data or data["nameWithOwner"].lower() != repo.lower():
         raise Halt("Repository unavailable or renamed")
     if data["isArchived"]:
         raise Halt("Repository archived. Choose an active repository.")
-    branch, issue = data["defaultBranchRef"], data["issue"]
+    branch = data["defaultBranchRef"]
     if not branch or not re.fullmatch("[0-9a-f]{40}", branch["target"]["oid"]):
         raise Halt("Default branch commit unavailable")
+    return dict(repo=data["nameWithOwner"], repo_id=data.get("id"), visibility=data["visibility"],
+                branch=branch["name"], base=branch["target"]["oid"]), data.get("issue")
+
+
+def check_repository(repo):
+    receipt, _ = repository_data(repo)
+    if receipt["visibility"] != "PUBLIC":
+        raise Halt("Expected a public repository")
+    return receipt
+
+
+def check_assignment(repo, number, *, public_text=None):
+    if number < 1:
+        raise RuntimeError("Expected a positive issue number")
+    import default_profile
+    default_profile.require_enabled(sys.modules[__name__], repo)
+    receipt, issue = repository_data(repo, number)
     if not issue or issue["number"] != number or issue["state"] != "OPEN":
         raise Halt("Expected an open issue")
     if issue["assignees"]["totalCount"] or issue["closedByPullRequestsReferences"]["totalCount"]:
         raise Halt("Issue assigned or linked to a closing PR")
     # Keep private issue text out of logs and receipts. Recheck before assignment.
     digest = hashlib.sha256(json.dumps([issue["title"], issue["body"]]).encode()).hexdigest()
-    return dict(time=now(), repo=data["nameWithOwner"], visibility=data["visibility"],
-                   issue=number, updated=issue["updatedAt"], content_sha256=digest,
-                   branch=branch["name"], base=branch["target"]["oid"], stage="preview")
+    if public_text is not None and receipt["visibility"] == "PUBLIC":
+        public_text.update(title=issue["title"], body=issue["body"])
+    return dict(receipt, time=now(), issue=number, updated=issue["updatedAt"],
+                content_sha256=digest, stage="preview")
 
 
 def assign(repo, number, dry_run, revision=None, retry=False, resume=False, local_only=False):
     receipt = check_assignment(repo, number)
     import assignment
     host = sys.modules[__name__]
-    if resume or assignment.run(host, receipt, dry_run, revision, retry):
+    if resume or assignment.run(host, receipt, dry_run, revision, retry, local_only=local_only):
         if revision or local_only:
             return 0
         import publish
@@ -488,10 +533,13 @@ def inventory(home, rows):
                 if not re.fullmatch(name + "-v-[0-9a-f]{8}", verifier):
                     raise Halt("Invalid verifier record")
                 expected[verifier] = home / verifier
-    for path in sorted(home.glob("peer-*/result.json")):
+    for path in sorted(home.glob("*/result.json")):
+        if not path.parent.name.startswith(("peer-", "verify-", "isolation-")):
+            continue
         data = json.loads(path.read_text())
         peer = path.parent.name
-        if (not re.fullmatch("peer-[0-9a-f]{12}", peer) or
+        if (not (identities.PEER.fullmatch(peer) or identities.VERIFY.fullmatch(peer)
+                 or identities.ISOLATION.fullmatch(peer)) or
                 data["worker"] != name or data["peer"] != peer):
             raise Halt("Invalid peer record")
         expected[peer] = path.parent / "worker"
@@ -507,6 +555,9 @@ def inventory(home, rows):
             raise Halt("Check sandbox identity or state for " + key)
         found[key] = row
     return {key: found.get(key) for key in expected}
+
+
+worker_alias = identities.display
 
 
 def peer_labels():
@@ -534,10 +585,8 @@ def list_sandboxes(show_all=False):
     rows = json.loads(sbx("ls", "--json"))
     labels = peer_labels()
     hidden = visible = 0
-    for path in sorted(ROOT.glob("trial-*/state.json")):
+    for path in identities.records(ROOT):
         home = path.parent
-        if not re.fullmatch("trial-[a-f0-9]{12}", home.name):
-            continue
         group = []
         for key, row in inventory(home, rows).items():
             if not row and not show_all:
@@ -553,7 +602,7 @@ def list_sandboxes(show_all=False):
         if group:
             if visible:
                 print()
-            print("Trial", home.name)
+            print("Worker", worker_alias(home.name))
 
             def display_order(entry):
                 repo, label, _, key = entry
@@ -574,6 +623,37 @@ def list_sandboxes(show_all=False):
     if hidden:
         print(f"Hidden absent sandboxes: {hidden}. Use ./agent list --all to include them.")
     return 0
+
+
+def retire_verifier(home, name, proof, expected):
+    """Only the just-passed disposable sandbox is eligible. Keep the host proof."""
+    try:
+        if (name == home.name or expected.get("stage") != "passed" or proof.is_symlink()
+                or json.loads(proof.read_text()) != expected):
+            raise Halt("Unconfirmed verifier evidence")
+        if identities.VERIFY.fullmatch(name):
+            if (proof != home / name / "result.json" or expected.get("peer") != name
+                    or expected.get("worker") != home.name):
+                raise Halt("Unexpected verifier proof")
+        elif (not re.fullmatch(re.escape(home.name) + "-v-[a-f0-9]{8}", name)
+              or proof.parent != home or expected.get("id") != home.name
+              or expected["events"][-2].get("verifier") != name):
+            raise Halt("Unexpected trial proof")
+
+        def current():
+            return inventory(home, json.loads(sbx("ls", "--json")))[name]
+
+        row = current()
+        if not row or not row.get("id") or row["status"] != "stopped":
+            raise Halt("Verifier not stopped")
+        fresh = current()
+        if not fresh or fresh.get("id") != row["id"] or fresh["status"] != "stopped":
+            raise Halt("Verifier identity changed")
+        sbx("rm", "--force", name)
+        if current() is not None:
+            raise Halt("Removal not confirmed")
+    except (Halt, RuntimeError, OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+        print("Verifier cleanup unconfirmed. Inspect", name, file=sys.stderr)
 
 
 def lifecycle(home, action, apply=False):
@@ -688,11 +768,22 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    assignment = sub.add_parser("assign", help="Verify, push and open a draft PR for an approved assignment",
+    add = sub.add_parser("add", help="Trust a public repository and select its worker")
+    add.add_argument("--policy", action="store_true", help=argparse.SUPPRESS)
+    add.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
+    remove = sub.add_parser("remove", help="Revoke local trust without deleting the checkout or GitHub repository")
+    remove.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
+    assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
-    assignment.add_argument("repo")
-    assignment.add_argument("number", type=int)
+    assignment.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
+    assignment.add_argument("number", type=int, nargs="?")
     mode = assignment.add_mutually_exclusive_group()
+    mode.add_argument("--configure-default", action="store_true",
+                      help="Alias for add REPO")
+    mode.add_argument("--prepare", nargs=2, metavar=("FILE", "CHECK"),
+                      help="Pin a public source and verifier in an unapproved local draft")
+    mode.add_argument("--approve-draft", metavar="ID",
+                      help="Revalidate and save a reviewed local draft without starting work")
     mode.add_argument("--resume", action="store_true",
                       help="Publish an existing verified assignment without another model call")
     mode.add_argument("--retry", action="store_true",
@@ -720,6 +811,13 @@ def main():
     check.add_argument("repo")
     check.add_argument("number", type=int)
     args = parser.parse_args()
+    if args.action == "assign" and args.number is None and not args.configure_default:
+        assignment.error("an issue number is required for assignment")
+    if args.action in ("assign", "add", "remove"):
+        args.repo = resolve_repo(args.repo)
+    if args.action == "remove":
+        import default_profile
+        return default_profile.remove(sys.modules[__name__], args.repo)
     if args.action == "auth":
         return host_auth(args.operation)
     ROOT.mkdir(mode=0o700, exist_ok=True)
@@ -730,7 +828,30 @@ def main():
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
+    if args.action == "add" or (args.action == "assign" and args.configure_default):
+        if args.action == "assign" and (args.dry_run or args.local_only):
+            raise Halt("Configuration cannot use --dry-run or --local-only")
+        if not sys.stdin.isatty():
+            raise Halt("Add repositories in an interactive terminal")
+        import default_profile
+        try:
+            host = sys.modules[__name__]
+            receipt = check_repository(args.repo)
+            if args.action == "add" and args.policy:
+                return default_profile.setup_policy(host, receipt)
+            return default_profile.trust(host, receipt)
+        except EOFError:
+            raise Halt("Configuration cancelled") from None
     if args.action == "assign":
+        if args.prepare or args.approve_draft is not None:
+            if args.dry_run or args.local_only:
+                raise Halt("Preparation and approval cannot use --dry-run or --local-only")
+            import assignment as tasks
+            host = sys.modules[__name__]
+            receipt = check_assignment(args.repo, args.number)
+            if args.prepare:
+                return tasks.draft(host, receipt, *args.prepare)
+            return tasks.approve_draft(host, receipt, args.approve_draft)
         if args.resume and args.local_only:
             raise Halt("--resume publishes an existing review and cannot use --local-only")
         return assign(args.repo, args.number, args.dry_run, retry=args.retry,
@@ -754,21 +875,20 @@ def main():
         return list_sandboxes(args.all)
     if args.action == "status":
         for path in sorted(p for key in ("state", "reuse", "recover")
-                           for p in ROOT.glob(f"trial-*/{key}.json")):
+                           for p in identities.records(ROOT, key)):
             state = json.loads(path.read_text())
             print(state["id"], state["fixture"], state["stage"], "attempts", state["attempts"])
         return 0
     if args.action == "start":
-        name = "trial-" + secrets.token_hex(6)
+        name = identities.reserve(ROOT)
         home = ROOT / name
-        home.mkdir()
         (home / "marker").write_text("synthetic")
         populate(home / "worker", FILES)
         state = dict(id=name, kit=KIT, fixture="resume-link-v1", attempts=0,
                      stage="new", events=[], started=now())
         save(home / "state.json", state)
     else:
-        if not re.fullmatch("trial-[a-f0-9]{12}", args.id):
+        if not identities.worker(args.id):
             raise RuntimeError("Invalid trial ID")
         home = ROOT / args.id
     path = home / "state.json"

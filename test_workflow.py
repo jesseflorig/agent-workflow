@@ -51,6 +51,14 @@ class Trials(unittest.TestCase):
             if '-v-' not in args[4]:
                 self.home = Path(args[-1]).parent
             return 0, ''
+        if verb == 'ls':
+            removed = {c[-1] for c in self.calls if c[2:3] == ('rm',)}
+            rows = [dict(name=c[4], id=c[4], agent='codex', status='stopped', workspaces=[c[-1]])
+                    for c in self.calls if c[2:3] == ('create',) and c[4] not in removed]
+            return 0, json.dumps(rows)
+        if verb == 'rm':
+            self.assertIn('-v-', args[-1])
+            return 0, ''
         if verb == 'settings':
             return 0, 'false'
         if verb in ('secret', 'stop'):
@@ -91,6 +99,8 @@ class Trials(unittest.TestCase):
         self.assertEqual(self.state()['attempts'], 2)
         names = [c[4] for c in self.calls if c[2:3] == ('create',)]
         self.assertEqual(len(set(names)), 3)
+        self.assertRegex(names[0], w.identities.WORKER)
+        self.assertEqual([c[-1] for c in self.calls if c[2:3] == ('rm',)], [names[2]])
         self.assertEqual(self.state()['stage'], 'passed')
         with self.assertRaises(RuntimeError):
             self.cli('resume', self.home.name)
@@ -313,7 +323,7 @@ class Trials(unittest.TestCase):
 
     def test_parallel_deny_before_tasks(self):
         self.actions = ['fix']
-        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and w.identities.worker(name))):
             self.cli('start','--scoped-key')
             with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
                  patch.object(w, 'sbx', return_value='200') as sbx, self.assertRaises(w.Halt):
@@ -324,7 +334,7 @@ class Trials(unittest.TestCase):
 
     def test_parallel_requires_positive_control(self):
         self.actions = ['fix']
-        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and w.identities.worker(name))):
             self.cli('start','--scoped-key')
             with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
                  patch.object(w, 'sbx', return_value='401') as sbx, self.assertRaises(w.Halt):
@@ -346,20 +356,20 @@ class Trials(unittest.TestCase):
             return '10\n14'
 
         self.actions = ['fix']
-        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and w.identities.worker(name))):
             self.cli('start', '--scoped-key')
             original = self.state()
             with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
                  patch.object(w, 'sbx', side_effect=sandbox):
                 self.assertEqual(self.cli('parallel', self.home.name), 0)
         self.assertEqual(original, self.state())
-        result = json.loads(next(self.home.glob('peer-*/result.json')).read_text())
+        result = json.loads(next(self.home.glob('isolation-*/result.json')).read_text())
         self.assertEqual(result['overlap_seconds_lower_bound'], 3)
         self.assertEqual(result['stage'], 'passed')
 
     def interrupt_edit(self):
         self.actions = ['fix']
-        scope = patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name))
+        scope = patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and w.identities.worker(name)))
         scope.start()
         self.addCleanup(scope.stop)
         self.cli('start', '--scoped-key')
@@ -596,6 +606,22 @@ class Trials(unittest.TestCase):
                                updatedAt='2026-12-26T00:00:00Z', assignees=dict(totalCount=0),
                                closedByPullRequestsReferences=dict(totalCount=0)))
 
+    def test_assign_uses_active_github_login(self):
+        response = json.dumps(dict(data=dict(repository=self.issue_data())))
+        with patch.object(w, "require", side_effect=["example", response]) as api:
+            self.cli("assign", "site", "2", "--dry-run")
+        self.assertEqual(api.call_args_list[0].args[:5], ("gh", "api", "--hostname", "github.com", "user"))
+        self.assertIn("owner=example", api.call_args.args)
+        preview, = self.root.glob("assignment-preview-*.json")
+        self.assertEqual(json.loads(preview.read_text())["repo"], "example/site")
+
+    def test_repo_shorthand_requires_valid_login(self):
+        with patch.object(w, "require", return_value="") as api:
+            with self.assertRaises(w.Halt):
+                self.cli("assign", "site", "2", "--dry-run")
+            api.assert_called_once()
+        self.assertFalse(self.calls)
+
     def test_assign_host_only(self):
         data = self.issue_data()
         with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))) as call:
@@ -774,7 +800,7 @@ class Trials(unittest.TestCase):
                 return
             self.cli('assign', 'example/site', '8')
             auto.assert_called_once()
-            verify.assert_called_once_with(w, home, candidate, approval, check)
+            verify.assert_called_once_with(w, home, candidate, approval, check, 0)
             self.assertEqual((dest/'sample.ini').read_bytes(), candidate)
             self.assertIn('+level', (dest/'candidate.patch').read_text())
             self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'review')
@@ -803,7 +829,7 @@ class Trials(unittest.TestCase):
                 remote.side_effect = [head] * (1 if revision == 'stale' else 2) + ['d'*40]
             if revision == 'success':
                 self.cli(*args)
-                verify.assert_called_once_with(w, home, revised, approval, check)
+                verify.assert_called_once_with(w, home, revised, approval, check, 1)
                 self.assertIn('Increase level', gen.call_args.args[3])
                 self.assertEqual(gen.call_args.args[2], deployed)
                 with self.assertRaisesRegex(w.Halt, 'already reserved'):

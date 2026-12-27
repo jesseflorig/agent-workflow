@@ -1,26 +1,38 @@
-"""Run a host-approved public single-file assignment with a retained worker."""
+"""Run an explicit public issue assignment with a retained worker."""
 import base64
 import difflib
 import fcntl
 import hashlib
 import json
+import identities
+import os
 import re
 import secrets
+import shlex
 import subprocess
+import sys
+import tempfile
 
+import repository
 import task_spec
 from task_spec import filename
 
-# Only a reviewed host brief reaches Codex. GitHub text is fingerprinted, never executed.
+# Bind stored approvals to the exact issue contents and base commit.
 FIELDS = ("repo", "issue", "base", "branch", "content_sha256", "visibility")
 
 
 def matching(w, receipt, approval):
+    if repository.wide(approval) and (not approval.get("repo_id") or receipt.get("repo_id") != approval["repo_id"]):
+        raise w.Halt("Repository identity changed")
     if receipt["visibility"] != "PUBLIC" or any(
             receipt[k] != approval.get(k) for k in FIELDS):
         raise w.Halt("Live assignment requires a matching public issue and base approval")
+    return worker_home(w, approval)
+
+
+def worker_home(w, approval):
     name = approval["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", name):
+    if not identities.worker(name):
         raise w.Halt("Invalid worker")
     return w.ROOT / name
 
@@ -83,9 +95,9 @@ def generate(w, name, content, brief, *, revise=False, file="input.txt", mode="a
     return base64.b64decode("".join(encoded.split()), validate=True)
 
 
-def verify(w, home, candidate, approval, check):
+def verify(w, home, candidate, approval, check, revision=0):
     # Use the existing peer lifecycle so list, stop and prune cover this verifier.
-    peer = "peer-" + secrets.token_hex(6)
+    peer = identities.verifier(approval["repo"], approval["issue"], revision)
     root = home / peer
     root.mkdir()
     (root / "marker").write_text("verification")
@@ -177,13 +189,53 @@ def retry_history(w, dest, receipt, approval):
     return [*history, previous]
 
 
-def run(w, receipt, dry_run, revision=None, retry=False):
+def check_trial(w, home):
+    if identities.LEGACY.fullmatch(home.name):
+        for path in identities.records(w.ROOT):
+            if identities.WORKER.fullmatch(path.parent.name):
+                replacement = json.loads(path.read_text())
+                if replacement.get("stage") == "passed" and replacement.get("scoped_key"):
+                    raise w.Halt("Legacy worker retired for assignments. Select a new worker and refresh the profile.")
+    state = json.loads((home / "state.json").read_text())
+    if state["stage"] != "passed" or not state.get("scoped_key"):
+        raise w.Halt("Expected a passed scoped trial")
+    history = home / "lifecycle.json"
+    if history.exists() and any(e["stage"] == "closing" for e in json.loads(history.read_text())):
+        raise w.Halt("Worker retired")
+
+
+def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
-    if not path.is_file():
-        if dry_run and not revision and not retry:
-            return False
+    import default_profile
+    default_profile.require_enabled(w, receipt["repo"])
+    save_default = False
+    if path.is_file():
+        approval = json.loads(path.read_text())
+        if ("default_profile" in approval or repository.wide(approval)) and default_profile.resolve(w, receipt) != approval:
+            raise w.Halt("Default profile changed or removed. Review the saved assignment.")
+    elif revision or retry:
         raise w.Halt("Live assignment requires a reviewed host approval")
-    approval = json.loads(path.read_text())
+    else:
+        approval = default_profile.resolve(w, receipt)
+        if approval is not None:
+            save_default = True
+        elif dry_run:
+            return False
+        elif not sys.stdin.isatty():
+            raise w.Halt("Live assignment requires a reviewed host approval or interactive assignment")
+        else:
+            try:
+                if default_profile.trusted_worker(w, receipt):
+                    print("Approve a reusable policy for this repository before the first run.")
+                    default_profile.setup_policy(w, receipt, run_after=True, local_only=local_only)
+                    approval = default_profile.resolve(w, receipt)
+                    if approval is None:
+                        raise w.Halt("Missing repository policy")
+                    save_default = True
+                else:
+                    approval = guided(w, receipt, local_only)
+            except EOFError:
+                raise w.Halt("Assignment cancelled") from None
     home = matching(w, receipt, approval)
     if not isinstance(approval.get("brief"), str) or not approval["brief"].strip():
         raise w.Halt("Missing reviewed assignment brief")
@@ -194,12 +246,7 @@ def run(w, receipt, dry_run, revision=None, retry=False):
                 check_synced_state(w, record_path)
             if previous["stage"] == "deferred":
                 raise w.Halt("Review deferred. Use agent restore before continuing.")
-        state = json.loads((home / "state.json").read_text())
-        if state["stage"] != "passed" or not state.get("scoped_key"):
-            raise w.Halt("Expected a passed scoped trial")
-        history = home / "lifecycle.json"
-        if history.exists() and any(e["stage"] == "closing" for e in json.loads(history.read_text())):
-            raise w.Halt("Worker retired")
+        check_trial(w, home)
         name = home.name
         worker = w.inventory(home, json.loads(w.sbx("ls", "--json")))[name]
         if not worker or worker["status"] != "stopped":
@@ -207,14 +254,22 @@ def run(w, receipt, dry_run, revision=None, retry=False):
         w.check_scope(name)
         if not w.openai_entry(name):
             raise w.Halt("Worker credential missing")
-        check = task_spec.prepare(w, approval, read_file)
-        file = filename(approval)
+        wide = repository.wide(approval)
+        if wide:
+            if revision:
+                raise w.Halt("The revise command currently supports append-only assignments")
+            root = repository.source(w, receipt)
+            file = approval["file"]
+            receipt.update(mode="repository")
+        else:
+            check = task_spec.prepare(w, approval, read_file)
+            file = filename(approval)
+            original = baseline = source(w, approval)
+            snippet = task_spec.fragment(w, original, approval)
+            if revision and approval["mode"] != "append":
+                raise w.Halt("Only append tasks can be revised")
         receipt.update(file=file, profile=approval["profile"], contract=task_spec.fingerprint(approval),
                        title=approval["title"], summary=approval["summary"], report=approval.get("report"))
-        original = baseline = source(w, approval)
-        snippet = task_spec.fragment(w, original, approval)
-        if revision and approval["mode"] != "append":
-            raise w.Halt("Exact replacement tasks cannot be revised")
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
@@ -224,14 +279,25 @@ def run(w, receipt, dry_run, revision=None, retry=False):
             receipt["prior_attempts"] = retry_history(w, dest, receipt, approval)
         elif dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
+        if wide or "default_profile" in approval:
+            issue_text = default_profile.issue_input(w, approval)
+            if wide:
+                print("Repository-wide assignment", receipt["repo"], receipt["issue"])
+            else:
+                print("Repository default", approval["profile"], file, approval["check"])
+            if save_default and not dry_run:
+                store_approval(w, receipt, approval)
         if dry_run:
-            print("Approved", file, "and stopped worker checked")
+            print("Approved", receipt["repo"] if wide else file, "and stopped worker checked")
             return False
         if not retry:
             dest.mkdir()
 
         def recheck():
-            matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
+            current = w.check_assignment(receipt["repo"], receipt["issue"])
+            matching(w, current, approval)
+            if wide and default_profile.repository_worker(w, current) != name:
+                raise w.Halt("Repository trust changed")
             if revision:
                 check_head(w, receipt["repo"], *revision[:2])
 
@@ -242,24 +308,43 @@ def run(w, receipt, dry_run, revision=None, retry=False):
 
         record("reserved", worker=name)
         try:
+            if wide:
+                bundle = repository.snapshot(w, root, receipt["base"])
             with w.active(name):
                 w.preflight(name, home / "worker")
                 w.reuse_worker(name)
                 recheck()
                 record("working")
-                edited = generate(w, name, baseline if revision else snippet, brief,
-                                  revise=bool(revision), file=file, mode=approval["mode"])
-            candidate = task_spec.assemble(w, original, approval, snippet, edited)
-            if candidate == baseline:
-                raise w.Halt("Worker returned an unchanged file")
+                if wide:
+                    candidate, receipt["pr_details"] = repository.generate(w, name, bundle, issue_text)
+                else:
+                    content = baseline if revision else snippet
+                    if "default_profile" in approval:
+                        edited = default_profile.generate(w, approval, issue_text, content, brief, revision)
+                    else:
+                        edited = generate(w, name, content, brief, revise=bool(revision), file=file, mode=approval["mode"])
+                    candidate = task_spec.assemble(w, original, approval, snippet, edited)
+                    if candidate == baseline:
+                        raise w.Halt("Worker returned an unchanged file")
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
-            peer = verify(w, home, candidate, approval, check)
+            if wide:
+                peer, receipt["tree"] = repository.verify(w, home, bundle, candidate, approval, receipt["pr_details"])
+            else:
+                sequence = len(list(dest.parent.glob("revision-*/result.json"))) if revision else 0
+                peer = verify(w, home, candidate, approval, check, sequence)
             recheck()
-            patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
-                                         "a/" + file, "b/" + file)
-            (dest / "candidate.patch").write_text("".join(patch))
+            if not wide:
+                patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
+                                             "a/" + file, "b/" + file)
+                (dest / "candidate.patch").write_text("".join(patch))
             (dest / file).write_bytes(candidate)
             record("review", verifier=peer)
+            proof = home / peer / "result.json"
+            if proof.is_file():
+                evidence = json.loads(proof.read_text())
+                if (evidence["candidate"] == receipt["candidate"] and evidence["contract"] == receipt["contract"]
+                        and task_spec.digest((dest / file).read_bytes()) == receipt["candidate"]):
+                    w.retire_verifier(home, peer, proof, evidence)
             return True
         except BaseException as error:
             record("interrupted", last_stage=receipt["stage"], error=type(error).__name__)
@@ -296,7 +381,7 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
     validate_preview(w, number, branch, head)
     path, previous = latest_review(w, repo, number)
     worker = previous["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+    if not identities.worker(worker):
         raise w.Halt("Invalid review worker")
     with (w.ROOT / worker / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -308,13 +393,18 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
             raise w.Halt("Deferred commit mismatch")
         if restore and previous["stage"] != "deferred":
             raise w.Halt("Only deferred reviews can be restored")
-        if not previous.get("file"):
-            raise w.Halt("Local candidate changed or missing")
-        content = path.with_name(filename(previous)).read_bytes()
-        if hashlib.sha256(content).hexdigest() != previous["candidate"]:
-            raise w.Halt("Local candidate changed")
-        if read_file(w, repo, head, filename(previous)) != content:
-            raise w.Halt("Published file differs from latest candidate")
+        if repository.wide(previous):
+            import publish
+            publish.evidence(w, path, previous)
+            repository.check_remote_tree(w, previous, head)
+        else:
+            if not previous.get("file"):
+                raise w.Halt("Local candidate changed or missing")
+            content = path.with_name(filename(previous)).read_bytes()
+            if hashlib.sha256(content).hexdigest() != previous["candidate"]:
+                raise w.Halt("Local candidate changed")
+            if read_file(w, repo, head, filename(previous)) != content:
+                raise w.Halt("Published file differs from latest candidate")
         check_head(w, repo, branch, head)
         if previous["stage"] == "deferred" and not restore:
             print("Already deferred", head)
@@ -363,3 +453,143 @@ def review(w, repo, number):
         raise w.Halt("No local assignments for this issue")
     print(json.dumps(sorted(rows, key=lambda row: row["time"]), indent=2))
     return 0
+
+
+def pinned(w, receipt, file, check):
+    if receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository")
+    data = {key: receipt[key] for key in FIELDS if key in receipt}
+    data.update(file=file, check=check)
+    try:
+        filename(data)
+    except ValueError:
+        raise w.Halt("Enter a top-level repository file such as README.md, without a directory.") from None
+    task_spec.verifier_path(w, data, file)
+    for path, key in ((file, "source"), (check, "check")):
+        blob = (task_spec.readme_verifier() if path == task_spec.README_CHECK
+                else read_file(w, receipt["repo"], receipt["base"], path))
+        if not 0 < len(blob) <= 32768 or b"\0" in blob:
+            raise w.Halt("Expected nonempty text files up to 32 KiB")
+        blob.decode()
+        data[key + "_sha256"] = task_spec.digest(blob)
+        if key == "source":
+            data["source_bytes"] = len(blob)
+    data.update(worker="", profile="", mode="", brief="", title="", summary="", context="", check_args=[])
+    return data
+
+
+def draft(w, receipt, file, check):
+    data = pinned(w, receipt, file, check)
+    key = secrets.token_hex(6)
+    path = w.ROOT / f"assignment-draft-{key}.json"
+    w.save(path, data)
+    print("Review and complete", path)
+    print("Choose append or replace. For replace add before and after strings.")
+    print("After review run ./agent assign", receipt["repo"], receipt["issue"], "--approve-draft", key)
+
+
+def approve_draft(w, receipt, key):
+    if not re.fullmatch("[0-9a-f]{12}", key):
+        raise w.Halt("Invalid draft ID")
+    path = w.ROOT / f"assignment-draft-{key}.json"
+    if path.is_symlink() or not path.is_file():
+        raise w.Halt("Expected a local assignment draft")
+    data = json.loads(path.read_text())
+    validate_draft(w, receipt, data)
+    store_approval(w, receipt, data)
+    print("Approved locally. No worker started.")
+
+
+def validate_draft(w, receipt, data, *, configure=False):
+    if not isinstance(data, dict) or not isinstance(data.get("worker"), str):
+        raise w.Halt("Invalid assignment draft")
+    home = worker_home(w, data) if configure else matching(w, receipt, data)
+    if not isinstance(data.get("brief"), str) or not data["brief"].strip():
+        raise w.Halt("Missing reviewed assignment brief")
+    check_trial(w, home)
+    task_spec.prepare(w, data, read_file)
+    task_spec.fragment(w, source(w, data), data)
+
+
+def store_approval(w, receipt, data):
+    directory = w.ROOT / "approvals"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    target = directory / (receipt["content_sha256"] + ".json")
+    # Publish the validated snapshot atomically without replacing prior approval.
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w") as tmp:
+        json.dump(data, tmp, indent=2)
+        tmp.flush()
+        try:
+            os.link(tmp.name, target)
+        except FileExistsError:
+            raise w.Halt("Approval already exists. Review it before proceeding.") from None
+
+
+def choose_worker(w):
+    workers = []
+    for path in identities.records(w.ROOT):
+        home = path.parent
+        try:
+            check_trial(w, home)
+        except w.Halt:
+            continue
+        workers.append(home.name)
+    if not workers:
+        raise w.Halt("Complete a scoped trial first")
+    worker = workers[0]
+    if len(workers) > 1:
+        for name in workers:
+            print(w.worker_alias(name), f"({name})" if identities.LEGACY.fullmatch(name) else "")
+        default = w.worker_alias(worker)
+        if sum(w.worker_alias(name) == default for name in workers) > 1:
+            default = worker
+        choice = input(f"Worker ID or alias [{default}]: ").strip()
+        if choice:
+            matches = [name for name in workers if choice in (name, w.worker_alias(name))]
+            if len(matches) != 1:
+                raise w.Halt("Choose a listed worker by unique alias or full ID")
+            worker = matches[0]
+    return worker
+
+
+def guided(w, receipt, local_only, *, configure=False, worker=None, run_after=False):
+    if receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository")
+    worker = worker or choose_worker(w)
+    print("Preparing", receipt["repo"], "at", receipt["base"])
+    print("Selected worker:", w.worker_alias(worker))
+    target = input("Repository file (e.g. README.md): ").strip()
+    try:
+        filename({"file": target})
+    except ValueError:
+        raise w.Halt("Enter a top-level repository file such as README.md, without a directory.") from None
+    data = pinned(w, receipt, target, input("Project check (e.g. checks/readme.py): ").strip())
+    data["worker"] = worker
+    data["check_args"] = shlex.split(input("Check arguments (shell quoting, optional): "))
+    data["mode"] = input("Edit mode (append/replace): ").strip()
+    if data["mode"] == "replace":
+        data["before"] = input("Exact original line or fragment: ")
+        data["after"] = input("Replacement: ")
+    elif data["mode"] != "append":
+        raise w.Halt("Choose append or replace")
+    data["profile"] = input("Task slug: ").strip()
+    data["brief"] = input("Worker instructions: ").strip()
+    if configure:
+        data.update(title="Repository default", summary="Scoped issue change")
+    else:
+        data["title"] = input("PR title: ").strip()
+        data["summary"] = input("PR summary: ").strip()
+    data["context"] = input("Reviewed project context: ").strip()
+    validate_draft(w, receipt, data, configure=configure)
+    if configure:
+        import default_profile
+        return default_profile.configure(w, receipt, data, run_after=run_after, local_only=local_only)
+    print(json.dumps(dict(data, worker=w.worker_alias(worker)), indent=2))
+    print("Review the pinned source and verifier before approving. Model calls are billed.")
+    print("Stop after local verification." if local_only else
+          "Push the verified branch, wait for Vercel and open a draft PR.")
+    if input("Type approve to save approval and run: ") != "approve":
+        raise w.Halt("Assignment cancelled")
+    matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), data)
+    store_approval(w, receipt, data)
+    return data

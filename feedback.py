@@ -52,6 +52,9 @@ def collect(data, pr):
 
 
 def handle(w, path, data, result, approval, draft=None):
+    if approval or draft:
+        import default_profile
+        default_profile.require_enabled(w, data["repo"])
     sent_path = path.with_name("replies.json")
     sent = json.loads(sent_path.read_text()) if sent_path.exists() else {}
     # sync.json is replaced even when closed PRs have no feedback.

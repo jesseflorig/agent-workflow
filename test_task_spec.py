@@ -12,7 +12,7 @@ class Contract(unittest.TestCase):
     def setUp(self):
         self.source = b"version=1\nprivate=untouched\n"
         self.script = b'raise RuntimeError("must not run on host")'
-        self.approval = dict(repo="example/settings", base="a"*40, file="sample.ini",
+        self.approval = dict(repo="example/settings", issue=1, base="a"*40, file="sample.ini",
                              profile="version", title="Update version", summary="Version change",
                              context="Version field only", mode="replace", before="version=1\n",
                              after="version=2\n", source_bytes=len(self.source),
@@ -78,3 +78,147 @@ class Contract(unittest.TestCase):
             self.assertEqual(spec.historical(path, data.copy())["file"], "example.ini")
             (path.parent/"copy.ini").write_bytes(self.source)
             self.assertNotIn("file", spec.historical(path, data.copy()))
+
+
+class Draft(unittest.TestCase):
+    def setUp(self):
+        import json
+        import sys
+        from contextlib import ExitStack
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(w, "ROOT", self.root))
+        self.receipt = dict(repo="example/settings", issue=1, visibility="PUBLIC",
+                            base="a"*40, branch="main", content_sha256="b"*64)
+        stack.enter_context(patch.object(w, "check_assignment", return_value=self.receipt))
+        stack.enter_context(patch.object(w, "sbx", side_effect=AssertionError))
+        self.stack = stack
+        self.run = assignment.run
+        stack.enter_context(patch.object(assignment, "run", side_effect=AssertionError))
+        self.files = {"sample.ini": b"old", "checks/test.py": b"raise Exception()"}
+        self.read = stack.enter_context(patch.object(
+            assignment, "read_file", side_effect=lambda *args: self.files[args[-1]]))
+        self.argv = ["agent", "assign", "example/settings", "1"]
+        stack.enter_context(patch.object(sys, "argv", self.argv))
+        self.argv.extend(["--prepare", *self.files])
+        w.main()
+        self.path = next(self.root.glob("assignment-draft-*.json"))
+        self.data = json.loads(self.path.read_text())
+        self.argv[4:] = ["--approve-draft", self.path.stem.split("-")[-1]]
+        self.target = self.root / "approvals" / ("b"*64 + ".json")
+        worker = "trial-" + "c"*12
+        (self.root / worker).mkdir()
+        w.save(self.root / worker / "state.json", dict(stage="passed", scoped_key=True))
+        self.complete = dict(self.data, worker=worker, title="Change version", summary="Update",
+                             context="Settings", profile="version", brief="Update the value",
+                             mode="replace", before="old", after="new")
+
+    def test_prepare_then_approve_once(self):
+        import json
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.data["source_bytes"], 3)
+        self.assertEqual(self.data["check_sha256"], spec.digest(self.files["checks/test.py"]))
+        w.save(self.path, self.complete)
+        w.main()
+        w.save(self.path, dict(self.complete, brief="Changed"))
+        with self.assertRaises(w.Halt):
+            w.main()
+        self.assertEqual(json.loads(self.target.read_text()), self.complete)
+
+    def test_reject_incomplete_stale_or_invalid(self):
+        for changes in (dict(worker=""), dict(base="d"*40), dict(content_sha256="e"*64),
+                        dict(before="missing"), dict(check_sha256="0"*64), dict(source_sha256="0"*64)):
+            w.save(self.path, dict(self.complete, **changes))
+            with self.assertRaises(w.Halt):
+                w.main()
+            self.assertFalse(self.target.exists())
+
+    def test_reject_private_and_unsafe_before_fetch(self):
+        self.read.reset_mock()
+        with self.assertRaises(w.Halt):
+            assignment.draft(w, dict(self.receipt, visibility="PRIVATE"), *self.files)
+        with self.assertRaises(w.Halt):
+            assignment.draft(w, self.receipt, "sample.ini", "../check.py")
+        self.read.assert_not_called()
+
+    def interactive(self, answer="approve"):
+        self.argv[4:] = []
+        self.stack.enter_context(patch.object(assignment, "run", self.run))
+        self.stack.enter_context(patch("sys.stdin.isatty", return_value=True))
+        self.stack.enter_context(patch("builtins.print"))
+        answers = [*self.files, "", "replace", "old", "new", "version",
+                   "Update the value", "Change version", "Update", "Settings", answer]
+        return self.stack.enter_context(patch("builtins.input", side_effect=answers))
+
+    def test_guided_assignment_publishes_after_approval(self):
+        import json
+        self.interactive()
+        worker = self.complete["worker"]
+        with patch.object(w, "sbx", return_value="[]"), patch.object(
+                w, "inventory", return_value={worker: {"status": "stopped"}}), patch.object(
+                w, "check_scope"), patch.object(w, "openai_entry", return_value=True), patch.object(
+                w, "active"), patch.object(w, "preflight"), patch.object(w, "reuse_worker"), patch.object(
+                assignment, "generate", return_value=b"new") as generate, patch.object(
+                assignment, "verify", return_value="peer"), patch("publish.automatic", return_value=0) as publish:
+            self.assertEqual(w.main(), 0)
+            self.assertEqual(json.loads(self.target.read_text()), self.complete)
+            generate.assert_called_once()
+            publish.assert_called_once()
+
+    def test_cancel_before_execution(self):
+        self.interactive("no")
+        with self.assertRaisesRegex(w.Halt, "cancelled"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_eof_before_execution(self):
+        self.interactive(EOFError())
+        with self.assertRaisesRegex(w.Halt, "cancelled"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_issue_changes_during_review(self):
+        self.interactive()
+        w.check_assignment.side_effect = [self.receipt, dict(self.receipt, content_sha256="d"*64)]
+        with self.assertRaisesRegex(w.Halt, "matching public issue"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_noninteractive_or_dry_run_never_prompts(self):
+        prompt = self.interactive()
+        with patch("sys.stdin.isatty", return_value=False), self.assertRaises(w.Halt):
+            w.main()
+        self.argv.append("--dry-run")
+        self.assertEqual(w.main(), 0)
+        prompt.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_multiple_workers_prompt_and_validate_selection(self):
+        other = self.root / ("trial-" + "d"*12)
+        other.mkdir()
+        w.save(other / "state.json", dict(stage="passed", scoped_key=True))
+        with patch("builtins.input", return_value="unknown") as prompt:
+            with self.assertRaisesRegex(w.Halt, "Choose a listed worker"):
+                assignment.guided(w, self.receipt, False)
+            self.assertIn("Worker ID", prompt.call_args.args[0])
+        with patch("builtins.input", side_effect=[other.name, *self.files, "", "append",
+                                                  "settings", "Update", "Title", "Summary", "Context", "approve"]):
+            data = assignment.guided(w, self.receipt, False)
+        self.assertEqual(data["worker"], other.name)
+
+    def test_worker_alias_selects_full_id_and_rejects_collisions(self):
+        other = self.root / "trial-900000000001"
+        other.mkdir()
+        w.save(other / "state.json", dict(stage="passed", scoped_key=True))
+        alias = w.worker_alias(other.name)
+        self.assertEqual(alias, "codex-maple-001")
+        with patch("builtins.input", side_effect=[alias, *self.files, "", "append",
+                                                  "settings", "Update", "Title", "Summary", "Context", "approve"]):
+            data = assignment.guided(w, self.receipt, False)
+        self.assertEqual(data["worker"], other.name)
+        duplicate = self.root / "trial-9000000003e9"
+        duplicate.mkdir()
+        w.save(duplicate / "state.json", dict(stage="passed", scoped_key=True))
+        with patch("builtins.input", return_value=alias), self.assertRaisesRegex(w.Halt, "unique alias"):
+            assignment.guided(w, self.receipt, False)
