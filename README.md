@@ -2,7 +2,9 @@
 
 Run a supervised Codex trial on macOS. Codex fixes a broken résumé link in a disposable website, then a fresh Docker Sandbox checks the edit. The host keeps the results so you can review the run or resume after an interruption.
 
-The demo uses a synthetic site. An experimental assignment mode also checks GitHub issues and can produce a local patch for an approved gradient, footer Source link, or résumé label change. Only the explicit `publish` command pushes a verified local commit to a GitHub preview branch and opens a draft PR after Vercel reports success. Use `publish --dry-run` to check it first.
+The demo uses a synthetic site. For approved GitHub issues, `./agent assign OWNER/REPO NUMBER` verifies the change, commits it in a separate worktree, pushes a preview branch and opens a draft PR after Vercel succeeds. It expects a trusted sibling checkout named after the repository and a GitHub noreply email configured in the controller.
+
+Use `--dry-run` to check eligibility or `--local-only` to stop at review. Use `--resume` to publish an existing verified assignment or recheck a pending preview without another model call. The standalone `publish` command supports manually prepared commits.
 
 ## Try it offline
 

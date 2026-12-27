@@ -382,11 +382,15 @@ def check_assignment(repo, number):
                    branch=branch["name"], base=branch["target"]["oid"], stage="preview")
 
 
-def assign(repo, number, dry_run, revision=None, retry=False):
+def assign(repo, number, dry_run, revision=None, retry=False, resume=False, local_only=False):
     receipt = check_assignment(repo, number)
     import assignment
-    if assignment.run(sys.modules[__name__], receipt, dry_run, revision, retry):
-        return 0
+    host = sys.modules[__name__]
+    if resume or assignment.run(host, receipt, dry_run, revision, retry):
+        if revision or local_only:
+            return 0
+        import publish
+        return publish.automatic(host, receipt, dry_run)
     path = ROOT / ("assignment-preview-" + secrets.token_hex(6) + ".json")
     save(path, receipt)
     print("GitHub eligibility passed", path.name, receipt["visibility"], "base", receipt["base"][:12])
@@ -605,12 +609,16 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    assignment = sub.add_parser("assign", help="Run an approved assignment or preview eligibility",
+    assignment = sub.add_parser("assign", help="Verify, push and open a draft PR for an approved assignment",
                                 allow_abbrev=False)
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
-    assignment.add_argument("--retry", action="store_true",
+    mode = assignment.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true",
+                      help="Publish an existing verified assignment without another model call")
+    mode.add_argument("--retry", action="store_true",
                             help="Retry a timed-out assignment after reviewing the prior attempt")
+    assignment.add_argument("--local-only", action="store_true", help="Stop after verification without publishing")
     assignment.add_argument("--dry-run", action="store_true",
                             help="Save a local preview without reserving work or starting a worker")
     revise = sub.add_parser("revise", help="Revise a reviewed stylesheet from a pinned preview",
@@ -644,7 +652,10 @@ def main():
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
     if args.action == "assign":
-        return assign(args.repo, args.number, args.dry_run, retry=args.retry)
+        if args.resume and args.local_only:
+            raise Halt("--resume publishes an existing review and cannot use --local-only")
+        return assign(args.repo, args.number, args.dry_run, retry=args.retry,
+                      resume=args.resume, local_only=args.local_only)
     if args.action == "review" and args.number is not None:
         from assignment import review
         return review(sys.modules[__name__], args.id, args.number)

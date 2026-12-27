@@ -3,6 +3,9 @@ import fcntl
 import hashlib
 import json
 import re
+import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import assignment
 
@@ -144,10 +147,70 @@ def ensure_draft(w, data, branch, head, url, expected):
     return find_draft(w, data, branch, head, created["number"])
 
 
-def run(w, args):
+def automatic(w, receipt, dry_run):
+    repo, number = receipt["repo"], receipt["issue"]
+    path, data = assignment.latest_review(w, repo, number)
+    if path != w.ROOT / ("assignment-" + receipt["content_sha256"]) / "result.json":
+        raise w.Halt("Expected the original verified assignment for this issue")
+    assignment.matching(w, receipt, data)
+    branch = f"agent/{number}-{data.get('profile', 'gradient')}"
+    args = SimpleNamespace(repo=repo, number=number, branch=branch, head=data["base"],
+                           checkout=path.parent / "site", dry_run=dry_run)
+    return run(w, args, expected_review=(path, data))
+
+
+def prepare(w, args, data, content):
+    controller = Path(__file__).resolve().parent
+    source = controller.parent / data["repo"].split("/")[1]
+    def git(folder, *cmd):
+        return w.require("git", "-C", str(folder), *cmd)
+
+    if args.checkout.is_symlink():
+        raise w.Halt("Unexpected checkout symlink")
+    repo = data["repo"]
+    if not args.checkout.exists():
+        if args.dry_run:
+            raise w.Halt("No prepared checkout. Resume without --dry-run to create one.")
+        url = git(source, "remote", "get-url", "--push", "--all", "origin")
+        if url.removesuffix(".git") not in {f"git@github.com:{repo}", f"https://github.com/{repo}"}:
+            raise w.Halt("Expected a sibling checkout of the approved GitHub repository")
+        if git(source, "rev-parse", "--show-toplevel") != str(source):
+            raise w.Halt("Unexpected source checkout")
+        if w.command("git", "-C", str(source), "cat-file", "-e", data["base"] + "^{commit}")[0]:
+            git(source, "fetch", "--no-tags", url, data["base"])
+        git(source, "worktree", "add", "-b", args.branch, str(args.checkout), data["base"])
+    if git(args.checkout, "rev-parse", "--show-toplevel") != str(args.checkout.resolve()):
+        raise w.Halt("Expected an isolated assignment checkout")
+    url = git(args.checkout, "remote", "get-url", "--push", "--all", "origin")
+    if url.removesuffix(".git") not in {f"git@github.com:{repo}", f"https://github.com/{repo}"}:
+        raise w.Halt("Unexpected assignment remote")
+    head = git(args.checkout, "rev-parse", "HEAD")
+    if head != data["base"] or args.dry_run:
+        return head
+    if (git(args.checkout, "symbolic-ref", "--short", "HEAD") != args.branch
+            or git(args.checkout, "status", "--porcelain", "--untracked-files=all")):
+        raise w.Halt("Expected a clean assignment worktree")
+    file = assignment.filename(data)
+    target = args.checkout / file
+    if target.is_symlink() or not target.is_file():
+        raise w.Halt("Expected a regular assignment file")
+    name = git(controller, "config", "user.name")
+    email = git(controller, "config", "user.email")
+    if not email.endswith("@users.noreply.github.com"):
+        raise w.Halt("Configure a GitHub noreply email in the controller checkout")
+    target.write_bytes(content)
+    title, _ = draft_text(data, head, "")
+    git(args.checkout, "-c", "user.name=" + name, "-c", "user.email=" + email,
+        "commit", "-m", title, "--", file)
+    return git(args.checkout, "rev-parse", "HEAD")
+
+
+def run(w, args, expected_review=None):
     repo, number, branch, head = args.repo, args.number, args.branch, args.head
     assignment.validate_preview(w, number, branch, head)
     path, data = assignment.latest_review(w, repo, number)
+    if expected_review and expected_review != (path, data):
+        raise w.Halt("Assignment changed before publication")
     worker = data["worker"]
     if not re.fullmatch("trial-[0-9a-f]{12}", worker):
         raise w.Halt("Invalid review worker")
@@ -171,6 +234,9 @@ def run(w, args):
         def git(*cmd):
             return w.require("git", "-C", str(args.checkout.resolve()), *cmd)
 
+        if expected_review:
+            head = prepare(w, args, data, content)
+            assignment.validate_preview(w, number, branch, head)
         destination = check_checkout(w, git, data, branch, head, content)
         ref = "refs/heads/" + branch
         receipt = path.with_name("publication.json")
@@ -211,10 +277,20 @@ def run(w, args):
             w.save(receipt, dict(record, preview={"state": "unverified"}))
         print("Published", head, branch, flush=True)
         record["preview"] = preview(w, repo, head)
+        if expected_review:
+            for _ in range(12):
+                if record["preview"]["state"] != "unverified":
+                    break
+                print("Waiting for Vercel preview", flush=True)
+                time.sleep(5)
+                record["preview"] = preview(w, repo, head)
         w.save(receipt, record)
         print("Vercel preview", record["preview"].get("url", record["preview"]["state"]))
         if record["preview"]["state"] == "unverified":
-            print("Repeat this command to check again. An unchanged remote head skips the push.")
+            if expected_review:
+                print(f"Resume with ./agent assign {repo} {number} --resume")
+            else:
+                print("Repeat this command to check again. An unchanged remote head skips the push.")
         if record["preview"]["state"] != "success":
             return 1
         assignment.matching(w, w.check_assignment(repo, number), data)

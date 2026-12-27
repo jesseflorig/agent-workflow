@@ -136,6 +136,45 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.pushes, 1)
         self.assertEqual(json.loads(receipt.read_text())["preview"]["url"], "https://demo.vercel.app")
 
+    def test_resume_waits_for_preview_and_reuses_publication(self):
+        dest = self.root / ("assignment-" + self.data["content_sha256"])
+        self.dest.rename(dest)
+        w.save(dest / "result.json", self.data)
+        self.site.rename(dest / "site")
+        self.site = dest / "site"
+        with patch("assignment.run") as generate, patch("publish.time.sleep",
+                                                         side_effect=lambda _: self.successful_preview()) as wait:
+            self.assertEqual(w.assign("example/site", 8, True, resume=True), 0)
+            self.assertEqual(self.pushes, 0)
+            self.assertEqual(w.assign("example/site", 8, False, resume=True), 0)
+            self.assertEqual(w.assign("example/site", 8, False, resume=True), 0)
+            wait.assert_called_once_with(5)
+            generate.assert_not_called()
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_prepare_isolated_commit(self):
+        self.git("branch", "-m", "unrelated")
+        self.git("remote", "set-url", "origin", self.url)
+        self.git("config", "user.email", "test@users.noreply.github.com")
+        args = publish.SimpleNamespace(checkout=self.dest / "site", branch="agent/8-gradient",
+                                       dry_run=False)
+        def local(*args):
+            return subprocess.run(args, check=True, capture_output=True, text=True).stdout.strip()
+        with patch.object(publish, "__file__", str(self.site / "publish.py")), patch.object(
+                w, "require", side_effect=local):
+            head = publish.prepare(w, args, self.data, self.css)
+            self.assertEqual(publish.prepare(w, args, self.data, self.css), head)
+            self.assertEqual(publish.check_checkout(w, lambda *cmd: local(
+                "git", "-C", str(args.checkout), *cmd), self.data, args.branch, head, self.css), self.url)
+        self.assertEqual(self.git("branch", "--show-current"), "unrelated")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+
+    def test_local_only_stops_at_review(self):
+        with patch("assignment.run", return_value=True), patch("publish.automatic") as auto:
+            self.assertEqual(w.assign("example/site", 8, False, local_only=True), 0)
+            auto.assert_not_called()
+
     def test_existing_branch_blocks_first_push(self):
         self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
         with self.assertRaisesRegex(w.Halt, "remote branch"):

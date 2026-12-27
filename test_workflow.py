@@ -647,10 +647,12 @@ class Trials(unittest.TestCase):
                 stack.enter_context(patch.object(w, key, return_value=True))
             stack.enter_context(patch.object(w, 'check_assignment', side_effect=lambda *_: receipt.copy()))
             stack.enter_context(patch.object(assignment, 'source', return_value=css))
+            auto = stack.enter_context(patch('publish.automatic', return_value=0))
             gen = stack.enter_context(patch.object(assignment, 'generate', return_value=candidate))
             verify = stack.enter_context(patch.object(assignment, 'verify', return_value='peer'))
             self.cli('assign', 'example/site', '8', '--dry-run')
             gen.assert_not_called()
+            auto.assert_not_called()
             dest = self.root/('assignment-'+'b'*64)
             self.assertFalse(dest.exists())
             if retry:
@@ -684,6 +686,7 @@ class Trials(unittest.TestCase):
                 self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'interrupted')
                 return
             self.cli('assign', 'example/site', '8')
+            auto.assert_called_once()
             verify.assert_called_once_with(w, home, candidate, approval)
             self.assertEqual((dest/'style.css').read_bytes(), candidate)
             self.assertIn('+body', (dest/'candidate.patch').read_text())
