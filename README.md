@@ -23,7 +23,7 @@ Read the [security policy](SECURITY.md) first. Start Docker Sandboxes with the [
 
 Run `./agent start --scoped-key` to try a disposable website repair. Enter a dedicated OpenAI project key at the hidden prompt. **Model calls are billed.** The worker retains its scoped key after stopping. When Codex finishes, enter `/exit` to start verification.
 
-Use `./agent list` to see repository, role, status and sandbox ID grouped by trial. Add `--all` to include absent sandboxes. Use `./agent review TRIAL_ID` to inspect a trial.
+Use `./agent list` to see repository, role, status and sandbox ID grouped by trial. Setup accepts a unique worker alias such as `codex-maple-001` or the full sandbox ID. Add `--all` to include absent sandboxes. Use `./agent review TRIAL_ID` to inspect a trial.
 
 ## Work on a GitHub issue
 

@@ -485,12 +485,19 @@ def guided(w, receipt, local_only, *, configure=False):
     print("Preparing", receipt["repo"], "at", receipt["base"])
     worker = workers[0]
     if len(workers) == 1:
-        print("Selected worker:", worker)
+        print("Selected worker:", w.worker_alias(worker))
     else:
-        print("Passed scoped trials:", ", ".join(workers))
-        worker = input(f"Worker ID [{worker}]: ").strip() or worker
-        if worker not in workers:
-            raise w.Halt("Choose a listed worker")
+        for name in workers:
+            print(w.worker_alias(name), f"({name})")
+        default = w.worker_alias(worker)
+        if sum(w.worker_alias(name) == default for name in workers) > 1:
+            default = worker
+        choice = input(f"Worker ID or alias [{default}]: ").strip()
+        if choice:
+            matches = [name for name in workers if choice in (name, w.worker_alias(name))]
+            if len(matches) != 1:
+                raise w.Halt("Choose a listed worker by unique alias or full ID")
+            worker = matches[0]
     data = pinned(w, receipt, input("Target file: ").strip(), input("Project check (.py): ").strip())
     data["worker"] = worker
     data["check_args"] = shlex.split(input("Check arguments (shell quoting, optional): "))
@@ -512,7 +519,7 @@ def guided(w, receipt, local_only, *, configure=False):
     if configure:
         import default_profile
         return default_profile.configure(w, receipt, data)
-    print(json.dumps(data, indent=2))
+    print(json.dumps(dict(data, worker=w.worker_alias(worker)), indent=2))
     print("Review the pinned source and verifier before approving. Model calls are billed.")
     print("Stop after local verification." if local_only else
           "Push the verified branch, wait for Vercel and open a draft PR.")

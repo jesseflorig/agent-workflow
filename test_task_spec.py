@@ -206,3 +206,19 @@ class Draft(unittest.TestCase):
                                                   "settings", "Update", "Title", "Summary", "Context", "approve"]):
             data = assignment.guided(w, self.receipt, False)
         self.assertEqual(data["worker"], other.name)
+
+    def test_worker_alias_selects_full_id_and_rejects_collisions(self):
+        other = self.root / "trial-900000000001"
+        other.mkdir()
+        w.save(other / "state.json", dict(stage="passed", scoped_key=True))
+        alias = w.worker_alias(other.name)
+        self.assertEqual(alias, "codex-maple-001")
+        with patch("builtins.input", side_effect=[alias, *self.files, "", "append",
+                                                  "settings", "Update", "Title", "Summary", "Context", "approve"]):
+            data = assignment.guided(w, self.receipt, False)
+        self.assertEqual(data["worker"], other.name)
+        duplicate = self.root / "trial-9000000003e9"
+        duplicate.mkdir()
+        w.save(duplicate / "state.json", dict(stage="passed", scoped_key=True))
+        with patch("builtins.input", return_value=alias), self.assertRaisesRegex(w.Halt, "unique alias"):
+            assignment.guided(w, self.receipt, False)

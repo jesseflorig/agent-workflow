@@ -543,6 +543,13 @@ def inventory(home, rows):
     return {key: found.get(key) for key in expected}
 
 
+def worker_alias(worker):
+    """Stable display name only. Sandbox operations always use the full ID."""
+    trees = ("ash", "birch", "cedar", "elm", "fir", "hazel", "holly", "juniper",
+             "larch", "maple", "oak", "pine", "redwood", "spruce", "walnut", "willow")
+    return f"codex-{trees[int(worker[6], 16)]}-{int(worker[7:], 16) % 1000:03d}"
+
+
 def peer_labels():
     """Use local receipts for display only. Inventory still validates ownership."""
     labels = {}
@@ -587,7 +594,7 @@ def list_sandboxes(show_all=False):
         if group:
             if visible:
                 print()
-            print("Trial", home.name)
+            print("Trial", worker_alias(home.name), f"({home.name})")
 
             def display_order(entry):
                 repo, label, _, key = entry

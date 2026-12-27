@@ -16,7 +16,7 @@ def configure(w, receipt, data):
     path = location(w, receipt["repo"])
     profile = {k: v for k, v in data.items() if k not in {
         "issue", "visibility", "base", "source_bytes", "source_sha256", "content_sha256", "title", "summary"}}
-    print(json.dumps(profile, indent=2))
+    print(json.dumps(dict(profile, worker=w.worker_alias(profile["worker"])), indent=2))
     print("Review the verifier at", receipt["base"])
     print("This authorizes future assignments across commits on this branch.")
     print("Public issue text and scoped source go to a paid tool-free model. Verified edits can publish.")
