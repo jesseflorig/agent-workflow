@@ -1,0 +1,27 @@
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.auth/
+.codex/
+auth.json
+credentials.json
+secrets/
+
+# Trial artifacts and evidence
+.agent-workflow/
+trial-*/
+evidence/
+browser-results.json
+ci-*.json
+*.log
+
+# Local tooling
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

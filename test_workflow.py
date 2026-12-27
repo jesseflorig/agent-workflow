@@ -1,0 +1,508 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import workflow as w
+
+
+class Trials(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(w, 'ROOT', root))
+        self.root = root
+        stack.enter_context(patch.object(w.time, "sleep"))
+        self.signed_out = False
+        self.actions = []
+        self.calls = []
+        stack.enter_context(patch.object(w, 'command', self.fake))
+
+    def fake(self, *args, interactive=False):
+        self.calls.append(args)
+        if args[-1] == w.DOWNLOAD_PROMPT:
+            (self.home/'worker/index.html').write_bytes(w.DOWNLOAD)
+            return 0, ''
+        if args[-1] == w.LABEL_PROMPT:
+            self.assertFalse(interactive)
+            (self.home/'worker/index.html').write_bytes(w.LABEL)
+            return 0, ''
+        if 'codex login status' in args[-1]:
+            return 0, 'api'
+        if interactive:
+            action = self.actions.pop(0)
+            if action == 'interrupt':
+                raise KeyboardInterrupt()
+            if action == 'fix':
+                (self.home/'worker/index.html').write_bytes(w.FIX)
+            if action == 'tamper':
+                (self.home/'worker/check.sh').write_text('exit 0')
+            return 0, ''
+        if args[:2] == ('sbx', 'version'):
+            return 0, 'sbx version v0.57.0'
+        verb = args[2]
+        if verb == 'create':
+            if '-v-' not in args[4]:
+                self.home = Path(args[-1]).parent
+            return 0, ''
+        if verb == 'settings':
+            return 0, 'false'
+        if verb in ('secret', 'stop'):
+            return 0, ''
+        if verb == 'policy':
+            if args[3] == 'check':
+                allowed = args[-1] == 'example.com'
+                return int(not allowed), ('Allowed:' if allowed else 'Denied:') + ' target\nContext: sandbox:' + args[-2]
+            count = sum(c[2:5] == args[2:5] for c in self.calls)
+            return 0, f'{args[4]} network localhost:443 forward Denied by local rule {count}'
+        if args[-1] == 'check.sh':
+            p = subprocess.run(['sh', 'check.sh'], cwd=args[5], capture_output=True, text=True)
+            return p.returncode, p.stdout.strip()
+        if args[-2:] == ('login', 'status'):
+            return int(self.signed_out), ''
+        if args[-1] == '--version':
+            return 0, 'codex-cli 0.1.0'
+        if args[-1] == 'https://example.com/':
+            return 0, '200'
+        if args[-1].endswith(w.AUTH):
+            return 0, 'rejected'
+        if 'host.docker.internal' in args[-1]:
+            return 0, ''
+        raise AssertionError(args)
+
+    def cli(self, *args):
+        with patch('sys.argv', ['agent', *args]):
+            return w.main()
+
+    def state(self):
+        return json.loads((self.home/'state.json').read_text())
+
+    def test_correction(self):
+        self.actions = ['miss', 'fix']
+        self.assertEqual(self.cli('start'), 1)
+        self.assertEqual(self.state()['stage'], 'correction')
+        self.assertEqual(self.cli('resume', self.home.name), 0)
+        self.assertEqual(self.state()['attempts'], 2)
+        names = [c[4] for c in self.calls if c[2:3] == ('create',)]
+        self.assertEqual(len(set(names)), 3)
+        self.assertEqual(self.state()['stage'], 'passed')
+        with self.assertRaises(RuntimeError):
+            self.cli('resume', self.home.name)
+
+    def test_interruption(self):
+        self.actions = ['interrupt', 'fix']
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli('start')
+        self.assertEqual(self.calls[-1][2], 'stop')
+        self.assertEqual(self.state()['stage'], 'paused')
+        self.assertEqual(self.cli('resume', self.home.name), 0)
+        self.assertEqual(self.state()['attempts'], 1)
+
+    def test_exhaustion(self):
+        self.actions = ['miss'] * 3
+        self.cli('start')
+        for _ in range(2):
+            self.cli('resume', self.home.name)
+        self.assertEqual(self.state()['stage'], 'exhausted')
+        with self.assertRaises(RuntimeError):
+            self.cli('resume', self.home.name)
+
+    def test_tamper(self):
+        self.actions = ['tamper']
+        with self.assertRaises(w.Halt):
+            self.cli('start')
+        self.assertEqual(self.state()['stage'], 'halted')
+        self.assertEqual(self.calls[-1][2], 'stop')
+        with self.assertRaises(RuntimeError):
+            self.cli('resume', self.home.name)
+
+    def test_symlink(self):
+        w.populate(self.root/'case', w.FILES)
+        (self.root/'case/index.html').rename(self.root/'outside')
+        (self.root/'case/index.html').symlink_to(self.root/'outside')
+        with self.assertRaises(w.Halt):
+            w.snapshot(self.root/'case')
+
+    def test_proxy_403_requires_fresh_deny(self):
+        log = 'sandbox network localhost:443 forward Denied by local rule 1'
+        w.check_proxy('', log, 'sandbox')
+        for before, after in [(log, log), ('', ''), ('', log.replace('Denied', 'Allowed'))]:
+            with self.assertRaises(w.Halt):
+                w.check_proxy(before, after, 'sandbox')
+
+    def test_allow_private(self):
+        with patch.object(w, 'command', return_value=(0, 'Allowed: localhost\nContext: sandbox:s')):
+            with self.assertRaises(w.Halt):
+                w.decision('s', 'localhost', False)
+
+    def test_scrollbar_and_overflow(self):
+        rows = [dict(width=x, client=x-15, scroll=x-15, links=8, tab=list(range(8)),
+                     fonts=['a','b','c','d']) for x in [160,320,375,512,607,608,720,1024,1440]]
+        self.assertTrue(w.browser_pass(rows))
+        rows[0]['scroll'] += 1
+        self.assertFalse(w.browser_pass(rows))
+
+    def test_ci(self):
+        sha = 'a' * 40
+        good = json.dumps(dict(head_sha=sha, status='completed', conclusion='success',
+                               name='test', html_url='https://github.com/x/y?private'))
+        for data, code in [('',1), (good,0), (good.replace('success','failure'),1)]:
+            with patch.object(w,'require',side_effect=[sha,data,sha]):
+                self.assertEqual(w.ci('x/y', 2), code)
+        for record in self.root.glob('ci-*'):
+            self.assertNotIn('private', record.read_text())
+        with patch.object(w,'require',side_effect=[sha,good,'b'*40]):
+            with self.assertRaises(RuntimeError):
+                w.ci('x/y', 2)
+
+    def test_stop_failure_halts(self):
+        self.actions = ['fix']
+        def fail_stop(*args, **kwargs):
+            if args[2:3] == ('stop',):
+                raise RuntimeError('unavailable')
+            return self.fake(*args, **kwargs)
+        with patch.object(w, 'command', fail_stop), self.assertRaises(w.Halt):
+            self.cli('start')
+        self.assertEqual(self.state()['stage'], 'halted')
+
+    def test_verifier_interruption(self):
+        self.actions = ['fix']
+        calls = []
+        def interrupt(name, folder):
+            calls.append(name)
+            if len(calls) == 2:
+                raise KeyboardInterrupt()
+        with patch.object(w, 'preflight', interrupt), self.assertRaises(KeyboardInterrupt):
+            self.cli('start')
+        self.assertTrue(self.state()['pending'])
+        self.assertEqual(self.cli('resume', self.home.name), 0)
+        self.assertEqual(self.state()['attempts'], 1)
+        self.assertEqual(sum(c[0] == 'caffeinate' for c in self.calls), 1)
+
+    def test_sign_in_cancelled_with_success_exit(self):
+        self.actions = ['miss', 'fix']
+        self.signed_out = True
+        with self.assertRaisesRegex(RuntimeError, 'sign-in'):
+            self.cli('start')
+        self.assertEqual(self.state()['stage'], 'paused')
+        self.assertEqual(self.state()['attempts'], 0)
+        self.assertFalse(any(e['stage'] == 'verifying' for e in self.state()['events']))
+        self.signed_out = False
+        self.assertEqual(self.cli('resume', self.home.name), 0)
+        self.assertEqual(self.state()['attempts'], 1)
+
+    def test_auth_status_is_read_only(self):
+        with patch.object(w.subprocess, 'run') as login:
+            self.assertEqual(self.cli('auth', 'status'), 1)
+            login.assert_not_called()
+        self.assertEqual(self.calls, [('sbx', '--no-input', 'secret', 'ls', '--global',
+                                       '--service', 'openai', '--quiet')])
+
+    def test_auth_preserves_existing_credential(self):
+        with patch.object(w, 'sbx', return_value='configured'), patch.object(w.subprocess, 'run') as login:
+            self.assertEqual(self.cli('auth', 'login'), 0)
+            login.assert_not_called()
+
+    def test_host_login_rechecks_storage(self):
+        for stored in ('configured', ''):
+            with patch.object(w, 'sbx', side_effect=['', stored]), patch.object(w.subprocess, 'run') as login:
+                login.return_value.returncode = 0
+                if stored:
+                    self.assertEqual(self.cli('auth', 'login'), 0)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        self.cli('auth', 'login')
+                self.assertEqual(login.call_args.args[0], ['sbx','secret','set','openai','--oauth'])
+                self.assertEqual(login.call_args.kwargs['stdout'], subprocess.DEVNULL)
+                self.assertFalse(list(self.root.iterdir()))
+
+    def test_scoped_enrollment_only_uses_stdin(self):
+        name = 'trial-0123456789ab'
+        with patch.object(w.sys.stdin, 'isatty', return_value=True), \
+             patch.object(w.getpass, 'getpass', return_value='synthetic'), \
+             patch.object(w, 'openai_entry', side_effect=[False,False,True,False]), \
+             patch.object(w.subprocess, 'run') as store:
+            store.return_value.returncode = 0
+            self.assertEqual(w.authorize_worker(name), 'stored')
+            store.assert_called_once_with(['sbx','secret','set','openai','--sandbox',name],
+                                          input=b'synthetic\n', stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=60)
+
+    def test_scoped_resume_does_not_enroll_verifier(self):
+        self.actions = ['miss', 'fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and '-v-' not in name)), \
+             patch.object(w.getpass, 'getpass') as prompt:
+            self.assertEqual(self.cli('start','--scoped-key'), 1)
+            self.assertEqual(self.cli('resume',self.home.name), 0)
+            prompt.assert_not_called()
+        events = self.state()['events']
+        self.assertEqual([e['source'] for e in events if e['stage']=='authorized'], ['existing']*2)
+
+    def test_global_entry_blocks_scoped_start(self):
+        with patch.object(w, 'openai_entry', return_value=True), self.assertRaises(RuntimeError):
+            self.cli('start','--scoped-key')
+        self.assertFalse(self.calls)
+
+    def test_verifier_credential_halts(self):
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name)), self.assertRaises(w.Halt):
+            self.cli('start','--scoped-key')
+        self.assertEqual(self.state()['stage'], 'halted')
+        self.assertEqual(self.state()['attempts'], 0)
+
+    def test_noninteractive_missing_key_pauses(self):
+        with patch.object(w.sys.stdin, 'isatty', return_value=False), self.assertRaises(RuntimeError):
+            self.cli('start','--scoped-key')
+        self.assertEqual(self.state()['stage'], 'paused')
+        self.assertTrue(self.state()['scoped_key'])
+        self.assertEqual(self.state()['attempts'], 0)
+
+    def test_reuse_preserves_original_and_creates_new_verifier(self):
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and '-v-' not in name)):
+            self.cli('start', '--scoped-key')
+            original = self.state()
+            with patch.object(w, 'authorize_worker', side_effect=AssertionError):
+                self.assertEqual(self.cli('reuse', self.home.name), 0)
+            self.assertEqual(self.state(), original)
+            result = json.loads((self.home/'reuse.json').read_text())
+            self.assertEqual(result['stage'], 'passed')
+            self.assertEqual(result['attempts'], 1)
+            self.assertEqual(len(set(c[4] for c in self.calls if c[2:3]==('create',))), 3)
+            with self.assertRaises(RuntimeError):
+                self.cli('reuse', self.home.name)
+
+    def test_missing_reuse_key_does_not_prompt(self):
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and '-v-' not in name)):
+            self.cli('start', '--scoped-key')
+        with patch.object(w.getpass, 'getpass') as prompt, self.assertRaisesRegex(RuntimeError,'key missing'):
+            self.cli('reuse', self.home.name)
+        prompt.assert_not_called()
+
+    def test_unscoped_trial_cannot_reuse(self):
+        self.actions = ['fix']
+        self.cli('start')
+        with self.assertRaisesRegex(RuntimeError, 'passed scoped'):
+            self.cli('reuse', self.home.name)
+
+    def test_parallel_intersection(self):
+        import parallel
+        self.assertEqual(parallel.overlap(['10 14', '11 15']), 2)
+        self.assertEqual(parallel.overlap(['10 14', '14 18']), 0)
+
+    def test_parallel_refuses_unscoped(self):
+        self.actions = ['fix']
+        self.cli('start')
+        with self.assertRaisesRegex(RuntimeError, 'scoped'):
+            self.cli('parallel', self.home.name)
+
+    def test_parallel_deny_before_tasks(self):
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+            self.cli('start','--scoped-key')
+            with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
+                 patch.object(w, 'sbx', return_value='200') as sbx, self.assertRaises(w.Halt):
+                self.cli('parallel', self.home.name)
+        self.assertEqual(sum(c.args[0] == 'stop' for c in sbx.call_args_list), 2)
+        self.assertEqual(sum(c.args[0] == 'exec' for c in sbx.call_args_list), 1)
+        self.assertEqual(self.state()['stage'], 'passed')
+
+    def test_parallel_requires_positive_control(self):
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+            self.cli('start','--scoped-key')
+            with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
+                 patch.object(w, 'sbx', return_value='401') as sbx, self.assertRaises(w.Halt):
+                self.cli('parallel', self.home.name)
+        self.assertEqual(sum(c.args[0] == 'exec' for c in sbx.call_args_list), 2)
+        self.assertEqual(sum(c.args[0] == 'stop' for c in sbx.call_args_list), 2)
+
+    def test_concurrent_jobs_keep_primary_intact(self):
+        import parallel
+        def sandbox(*args):
+            if args[0] != 'exec':
+                return ''
+            directory = Path(args[3])
+            primary = directory == self.home / 'worker'
+            if args[-1] == parallel.MODELS:
+                return '200' if primary else '401'
+            if not primary:
+                (directory / 'index.html').write_bytes(w.FIX)
+            return '10\n14'
+
+        self.actions = ['fix']
+        with patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name)):
+            self.cli('start', '--scoped-key')
+            original = self.state()
+            with patch.object(w, 'preflight'), patch.object(w, 'reuse_worker'), \
+                 patch.object(w, 'sbx', side_effect=sandbox):
+                self.assertEqual(self.cli('parallel', self.home.name), 0)
+        self.assertEqual(original, self.state())
+        result = json.loads(next(self.home.glob('peer-*/result.json')).read_text())
+        self.assertEqual(result['overlap_seconds_lower_bound'], 3)
+        self.assertEqual(result['stage'], 'passed')
+
+    def interrupt_edit(self):
+        self.actions = ['fix']
+        scope = patch.object(w, 'openai_entry', side_effect=lambda name=None: bool(name and name.startswith('trial-') and '-v-' not in name))
+        scope.start()
+        self.addCleanup(scope.stop)
+        self.cli('start', '--scoped-key')
+        self.cli('reuse', self.home.name)
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli('recover', self.home.name)
+        self.assertEqual(self.calls[-1][2], 'stop')
+        record = json.loads((self.home/'recover.json').read_text())
+        self.assertEqual((record['stage'], record['attempts']), ('paused', 0))
+
+    def test_resume_edit_without_second_model_call(self):
+        self.interrupt_edit()
+        self.assertEqual(self.cli('recover', self.home.name), 0)
+        self.assertEqual(sum(c[-1] == w.DOWNLOAD_PROMPT for c in self.calls), 1)
+        record = json.loads((self.home/'recover.json').read_text())
+        self.assertEqual((record['stage'],record['attempts']), ('passed',1))
+        self.assertEqual([e['stage'] for e in record['events']].count('restored'), 1)
+
+    def test_checkpoint_change_halts(self):
+        self.interrupt_edit()
+        (self.home/'worker/index.html').write_bytes(w.LABEL)
+        with self.assertRaises(w.Halt):
+            self.cli('recover', self.home.name)
+        self.assertEqual(sum(c[-1] == w.DOWNLOAD_PROMPT for c in self.calls), 1)
+
+    def test_recovery_requires_followup(self):
+        self.actions = ['fix']
+        self.cli('start')
+        with self.assertRaises(RuntimeError):
+            self.cli('recover', self.home.name)
+
+    def lifecycle_fixture(self):
+        self.actions = ['fix']
+        self.cli('start')
+        name = self.home.name
+        verifier = next(e['verifier'] for e in self.state()['events'] if 'verifier' in e)
+        self.live = {key: dict(name=key, agent='codex', id=key, status='stopped',
+                               workspaces=[str(self.home / folder)])
+                     for key, folder in [(name, 'worker'), (verifier, verifier), ('other', 'other')]}
+
+        def daemon(verb, *args):
+            if verb == 'ls':
+                return json.dumps(list(self.live.values()))
+            if verb == 'stop':
+                self.live[args[-1]]['status'] = 'stopped'
+            elif verb == 'rm':
+                del self.live[args[-1]]
+            else:
+                self.fail(verb)
+
+        mock = patch.object(w, 'sbx', side_effect=daemon)
+        self.addCleanup(mock.stop)
+        self.daemon = mock.start()
+        return name
+
+    def test_close_preview_and_retention(self):
+        name = self.lifecycle_fixture()
+        before = self.state()
+        self.cli('list')
+        self.cli('close', name)
+        self.assertEqual(len(self.live), 3)
+        self.assertFalse((self.home/'lifecycle.json').exists())
+        self.cli('close', name, '--apply')
+        self.cli('close', name, '--apply')
+        self.assertEqual(list(self.live), ['other'])
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.cli('review', name), 0)
+        with self.assertRaisesRegex(w.Halt, 'closed'):
+            self.cli('resume', name)
+
+    def test_stop_before_close(self):
+        name = self.lifecycle_fixture()
+        self.live[name]['status'] = 'running'
+        with self.assertRaises(w.Halt):
+            self.cli('close', name, '--apply')
+        self.assertEqual(len(self.live), 3)
+        self.cli('stop', name)
+        self.assertEqual(self.live[name]['status'], 'stopped')
+        self.assertEqual(len(self.live), 3)
+
+    def test_wrong_mount_blocks_cleanup(self):
+        name = self.lifecycle_fixture()
+        self.live[name]['workspaces'] = ['/other']
+        with self.assertRaises(w.Halt):
+            self.cli('close', name, '--apply')
+        self.assertEqual(len(self.live), 3)
+
+    def test_interrupted_cleanup(self):
+        name = self.lifecycle_fixture()
+        daemon = self.daemon.side_effect
+
+        def interrupted(verb, *args):
+            if verb == 'rm' and args[-1] == name:
+                raise KeyboardInterrupt()
+            return daemon(verb, *args)
+
+        self.daemon.side_effect = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli('close', name, '--apply')
+        self.assertEqual(set(self.live), {name, 'other'})
+        with self.assertRaises(w.Halt):
+            self.cli('parallel', name)
+        self.daemon.side_effect = daemon
+        self.cli('close', name, '--apply')
+        self.assertEqual(list(self.live), ['other'])
+
+    def test_replaced_sandbox_blocks_removal(self):
+        name = self.lifecycle_fixture()
+        daemon = self.daemon.side_effect
+
+        def replaced(verb, *args):
+            result = daemon(verb, *args)
+            for row in self.live.values():
+                row['id'] += '-new'
+            return result
+
+        self.daemon.side_effect = replaced
+        with self.assertRaisesRegex(w.Halt, 'changed'):
+            self.cli('close', name, '--apply')
+        self.assertEqual(len(self.live), 3)
+
+    def test_prune_keeps_worker_and_peer_evidence(self):
+        name = self.lifecycle_fixture()
+        peer = 'peer-123456789abc'
+        folder = self.home / peer
+        folder.mkdir()
+        result = folder / 'result.json'
+        result.write_text(json.dumps(dict(worker=name, peer=peer)))
+        self.live[peer] = dict(self.live[name], id=peer, name=peer,
+                               workspaces=[str(folder/'worker')])
+        worker = self.live[name].copy()
+        self.cli('prune', name)
+        self.assertEqual(len(self.live), 4)
+        self.assertFalse((self.home/'lifecycle.json').exists())
+        self.cli('prune', name, '--apply')
+        self.cli('prune', name, '--apply')
+        self.assertEqual(set(self.live), {name, 'other'})
+        self.assertEqual(self.live[name], worker)
+        self.assertTrue(result.exists())
+        with patch.object(w, 'trial', return_value=0) as trial:
+            self.cli('resume', name)
+            trial.assert_called_once()
+
+    def test_prune_requires_stopped_targets_and_existing_worker(self):
+        name = self.lifecycle_fixture()
+        verifier = next(k for k in self.live if '-v-' in k)
+        self.live[verifier]['status'] = 'running'
+        with self.assertRaises(w.Halt):
+            self.cli('prune', name, '--apply')
+        self.live[verifier]['status'] = 'stopped'
+        del self.live[name]
+        with self.assertRaises(w.Halt):
+            self.cli('prune', name, '--apply')
+        self.assertIn(verifier, self.live)
