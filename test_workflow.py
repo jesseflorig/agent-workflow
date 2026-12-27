@@ -506,3 +506,47 @@ class Trials(unittest.TestCase):
         with self.assertRaises(w.Halt):
             self.cli('prune', name, '--apply')
         self.assertIn(verifier, self.live)
+
+    def issue_data(self):
+        return dict(nameWithOwner='example/site', visibility='PRIVATE', isArchived=False,
+                    defaultBranchRef=dict(name='main', target=dict(oid='a'*40)),
+                    issue=dict(number=2, state='OPEN', title='private title', body='private body',
+                               updatedAt='2026-12-26T00:00:00Z', assignees=dict(totalCount=0),
+                               closedByPullRequestsReferences=dict(totalCount=0)))
+
+    def test_plan_host_only(self):
+        data = self.issue_data()
+        with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))) as call:
+            self.cli('plan', 'example/site', '2')
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(call.call_args.args[:3], ('gh', 'api', 'graphql'))
+        path, = self.root.glob('plan-*.json')
+        receipt = json.loads(path.read_text())
+        self.assertEqual(receipt['base'], 'a'*40)
+        self.assertEqual(receipt['visibility'], 'PRIVATE')
+        self.assertEqual(len(receipt['content_sha256']), 64)
+        self.assertNotIn('private', path.read_text() + w.sys.stdout.getvalue())
+        self.assertFalse(self.calls)
+
+    def test_plan_refuses_conflicts(self):
+        for field in ('assignees', 'closedByPullRequestsReferences', 'state'):
+            data = self.issue_data()
+            data['issue'][field] = 'CLOSED' if field == 'state' else dict(totalCount=1)
+            with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))):
+                with self.assertRaises(w.Halt):
+                    self.cli('plan', 'example/site', '2')
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_plan_rejects_invalid_input_before_request(self):
+        for repo, number in [('x/..', '1'), ('--help', '1'), ('example/site', '0')]:
+            with self.assertRaises(RuntimeError):
+                self.cli('plan', '--', repo, number)
+        self.assertFalse(self.calls)
+
+    def test_plan_rejects_archived_repository(self):
+        data = self.issue_data()
+        data['isArchived'] = True
+        with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))):
+            with self.assertRaisesRegex(w.Halt, 'Repository archived'):
+                self.cli('plan', 'example/site', '2')
+        self.assertFalse(list(self.root.iterdir()))

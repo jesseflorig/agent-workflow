@@ -345,6 +345,48 @@ def trial(path, state):
         raise
 
 
+def plan(repo, number):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo or number < 1:
+        raise RuntimeError("Expected owner/repo and positive issue number")
+    owner, name = repo.split("/")
+    query = """query($owner:String!, $name:String!, $issue:Int!) {
+      repository(owner:$owner, name:$name) {
+        nameWithOwner visibility isArchived
+        defaultBranchRef { name target { oid } }
+        issue(number:$issue) {
+          number state title body updatedAt
+          assignees { totalCount }
+          closedByPullRequestsReferences { totalCount }
+        }
+      }
+    }"""
+    response = json.loads(require("gh", "api", "graphql", "--hostname", "github.com",
+                                  "-f", "query=" + query, "-f", "owner=" + owner,
+                                  "-f", "name=" + name, "-F", "issue=" + str(number)))
+    data = response["data"]["repository"]
+    if not data or data["nameWithOwner"].lower() != repo.lower():
+        raise Halt("Repository unavailable or renamed")
+    if data["isArchived"]:
+        raise Halt("Repository archived. Choose an active repository.")
+    branch, issue = data["defaultBranchRef"], data["issue"]
+    if not branch or not re.fullmatch("[0-9a-f]{40}", branch["target"]["oid"]):
+        raise Halt("Default branch commit unavailable")
+    if not issue or issue["number"] != number or issue["state"] != "OPEN":
+        raise Halt("Expected an open issue")
+    if issue["assignees"]["totalCount"] or issue["closedByPullRequestsReferences"]["totalCount"]:
+        raise Halt("Issue assigned or linked to a closing PR")
+    # Keep private issue text out of logs and receipts. Recheck before assignment.
+    digest = hashlib.sha256(json.dumps([issue["title"], issue["body"]]).encode()).hexdigest()
+    receipt = dict(time=now(), repo=data["nameWithOwner"], visibility=data["visibility"],
+                   issue=number, updated=issue["updatedAt"], content_sha256=digest,
+                   branch=branch["name"], base=branch["target"]["oid"], stage="preview")
+    path = ROOT / ("plan-" + secrets.token_hex(6) + ".json")
+    save(path, receipt)
+    print("Host preview", path.name, receipt["visibility"], "base", receipt["base"][:12])
+    print("No reservation or worker access. Review overlapping work before assignment.")
+    return 0
+
+
 def ci(repo, number):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo or number < 1:
         raise RuntimeError("Expected owner/repo and positive PR number")
@@ -540,6 +582,9 @@ def main():
     sub.add_parser("review").add_argument("id")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
+    preview = sub.add_parser("plan", help="Preview an unassigned GitHub issue on the host")
+    preview.add_argument("repo")
+    preview.add_argument("number", type=int)
     check = sub.add_parser("ci", help="Capture GitHub check runs at the PR head")
     check.add_argument("repo")
     check.add_argument("number", type=int)
@@ -551,6 +596,8 @@ def main():
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
+    if args.action == "plan":
+        return plan(args.repo, args.number)
     if args.action == "ci":
         return ci(args.repo, args.number)
     if args.action == "list":
