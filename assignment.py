@@ -21,12 +21,16 @@ def matching(w, receipt, approval):
     return w.ROOT / name
 
 
-def source(w, approval):
+def stylesheet(w, repo, commit):
     # Read a single pinned Git blob without checking out or running repository code.
     encoded = w.require("gh", "api", "--hostname", "github.com",
-                        "repos/{repo}/contents/style.css?ref={base}".format(**approval),
+                        f"repos/{repo}/contents/style.css?ref={commit}",
                         "--jq", ".content")
-    css = base64.b64decode("".join(encoded.split()), validate=True)
+    return base64.b64decode("".join(encoded.split()), validate=True)
+
+
+def source(w, approval):
+    css = stylesheet(w, approval["repo"], approval["base"])
     if len(css) != approval["css_bytes"] or len(css) > 32768 or hashlib.sha256(css).hexdigest() != approval["css_sha256"]:
         raise w.Halt("Unexpected stylesheet")
     return css
@@ -41,7 +45,9 @@ def validate(w, original, candidate):
     return extra
 
 
-def generate(w, name, css, brief):
+def generate(w, name, css, brief, *, revise=False):
+    scope = ("Replace only the previously appended gradient section starting at the second "
+             "body rule. Preserve the original prefix byte for byte. " if revise else "Append CSS only. ")
     folder = "/tmp/assignment-" + secrets.token_hex(8)
     run = ("exec", "--no-progress")
     w.sbx(*run, name, "sh", "-ec",
@@ -50,7 +56,7 @@ def generate(w, name, css, brief):
     args = (*run, "-w", folder, name)
     result = w.command("caffeinate", "-i", "sbx", "--no-input", *args, "codex", "exec",
                        "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
-                       "Edit only style.css in this directory. Append CSS only, without comments, "
+                       "Edit only style.css in this directory. " + scope + "No comments, "
                        "URLs or imports. No network or installs. " + brief)
     if result[0]:
         raise w.Halt("Worker execution failed")
@@ -99,10 +105,41 @@ def verify(w, home, candidate, approval):
     return peer
 
 
-def run(w, receipt, dry_run):
+def check_head(w, repo, branch, head):
+    from urllib.parse import quote
+    current = w.require("gh", "api", "--hostname", "github.com",
+                        f"repos/{repo}/branches/{quote(branch, safe='')}", "--jq", ".commit.sha")
+    if current != head:
+        raise w.Halt("Review branch moved. Inspect the new preview before revising.")
+
+
+def revision_input(w, root, approval, original, revision, receipt):
+    branch, head, feedback = revision
+    if (not re.fullmatch(r"agent/[A-Za-z0-9_-]+", branch)
+            or not branch.startswith(f"agent/{receipt['issue']}-")
+            or not re.fullmatch("[a-f0-9]{40}", head)):
+        raise w.Halt("Expected agent/ISSUE-description and a full reviewed commit SHA")
+    if not feedback.strip() or len(feedback) > 4000 or "\0" in feedback:
+        raise w.Halt("Expected 1 to 4000 characters of reviewed feedback")
+    parent = json.loads((root / "result.json").read_text())
+    if (parent["stage"] != "review" or parent["worker"] != approval["worker"]
+            or any(parent[k] != approval[k] for k in FIELDS)
+            or hashlib.sha256((root / "style.css").read_bytes()).hexdigest() != parent["candidate"]):
+        raise w.Halt("Original review missing or changed")
+    check_head(w, receipt["repo"], branch, head)
+    css = stylesheet(w, receipt["repo"], head)
+    validate(w, original, css)
+    digest = hashlib.sha256(feedback.encode()).hexdigest()
+    receipt.update(review_branch=branch, reviewed_head=head, feedback_sha256=digest,
+                   reviewed_css=hashlib.sha256(css).hexdigest())
+    dest = root / ("revision-" + head + "-" + digest)
+    return css, dest
+
+
+def run(w, receipt, dry_run, revision=None):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     if not path.is_file():
-        if dry_run:
+        if dry_run and not revision:
             return False
         raise w.Halt("Live assignment requires a reviewed host approval")
     approval = json.loads(path.read_text())
@@ -124,14 +161,23 @@ def run(w, receipt, dry_run):
         w.check_scope(name)
         if not w.openai_entry(name):
             raise w.Halt("Worker credential missing")
-        css = source(w, approval)
+        original = css = source(w, approval)
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
+        brief = approval["brief"]
+        if revision:
+            css, dest = revision_input(w, dest, approval, original, revision, receipt)
+            brief += "\nReviewed feedback supersedes conflicting design details:\n" + revision[2]
         if dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
         if dry_run:
             print("Approved stylesheet and stopped worker checked")
             return False
         dest.mkdir()
+
+        def recheck():
+            matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
+            if revision:
+                check_head(w, receipt["repo"], *revision[:2])
 
         def record(stage, **details):
             receipt.update(stage=stage, **details)
@@ -143,13 +189,15 @@ def run(w, receipt, dry_run):
             with w.active(name):
                 w.preflight(name, home / "worker")
                 w.reuse_worker(name)
-                matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
+                recheck()
                 record("working")
-                candidate = generate(w, name, css, approval["brief"])
-            validate(w, css, candidate)
+                candidate = generate(w, name, css, brief, revise=bool(revision))
+            if candidate == css:
+                raise w.Halt("Worker returned an unchanged stylesheet")
+            validate(w, original, candidate)
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
             peer = verify(w, home, candidate, approval)
-            matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
+            recheck()
             patch = difflib.unified_diff(css.decode().splitlines(True), candidate.decode().splitlines(True),
                                          "a/style.css", "b/style.css")
             (dest / "candidate.patch").write_text("".join(patch))
@@ -159,3 +207,24 @@ def run(w, receipt, dry_run):
         except BaseException:
             record("interrupted", last_stage=receipt["stage"])
             raise
+
+
+def review(w, repo, number):
+    """Show local review artifacts even if the issue or its branch changed."""
+    rows = []
+    for path in w.ROOT.glob("assignment-*/result.json"):
+        parent = json.loads(path.read_text())
+        if parent["repo"].lower() != repo.lower() or parent["issue"] != number:
+            continue
+        for record in [path, *path.parent.glob("revision-*/result.json")]:
+            data = json.loads(record.read_text())
+            entry = dict(time=data["time"], stage=data["stage"],
+                         input_commit=data.get("reviewed_head", data["base"]),
+                         candidate=data.get("candidate"), record=str(record))
+            if data["stage"] == "review":
+                entry["patch"] = str(record.with_name("candidate.patch"))
+            rows.append(entry)
+    if not rows:
+        raise w.Halt("No local assignments for this issue")
+    print(json.dumps(sorted(rows, key=lambda row: row["time"]), indent=2))
+    return 0

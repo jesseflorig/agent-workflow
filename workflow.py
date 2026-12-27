@@ -382,10 +382,10 @@ def check_assignment(repo, number):
                    branch=branch["name"], base=branch["target"]["oid"], stage="preview")
 
 
-def assign(repo, number, dry_run):
+def assign(repo, number, dry_run, revision=None):
     receipt = check_assignment(repo, number)
     import assignment
-    if assignment.run(sys.modules[__name__], receipt, dry_run):
+    if assignment.run(sys.modules[__name__], receipt, dry_run, revision):
         return 0
     path = ROOT / ("assignment-preview-" + secrets.token_hex(6) + ".json")
     save(path, receipt)
@@ -586,7 +586,9 @@ def main():
     close.add_argument("id")
     close.add_argument("--apply", action="store_true", help="Remove stopped sandboxes and scoped secrets")
     sub.add_parser("status", help="Show local trial states")
-    sub.add_parser("review").add_argument("id")
+    review = sub.add_parser("review", help="Inspect a trial or local issue revision history")
+    review.add_argument("id", help="Trial ID or owner/repo")
+    review.add_argument("number", type=int, nargs="?", help="Issue number for owner/repo")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
     assignment = sub.add_parser("assign", help="Run an approved stylesheet assignment or preview eligibility",
@@ -595,6 +597,14 @@ def main():
     assignment.add_argument("number", type=int)
     assignment.add_argument("--dry-run", action="store_true",
                             help="Save a local preview without reserving work or starting a worker")
+    revise = sub.add_parser("revise", help="Revise a reviewed stylesheet from a pinned preview",
+                            allow_abbrev=False)
+    revise.add_argument("repo")
+    revise.add_argument("number", type=int)
+    revise.add_argument("--branch", required=True, help="agent/ISSUE-description")
+    revise.add_argument("--head", required=True, help="Full reviewed commit SHA")
+    revise.add_argument("--feedback-file", type=Path, required=True, help="Reviewed plain text for the worker")
+    revise.add_argument("--dry-run", action="store_true", help="Validate without worker execution")
     check = sub.add_parser("ci", help="Capture GitHub check runs at the PR head")
     check.add_argument("repo")
     check.add_argument("number", type=int)
@@ -608,6 +618,12 @@ def main():
         return 0 if ok else 1
     if args.action == "assign":
         return assign(args.repo, args.number, args.dry_run)
+    if args.action == "review" and args.number is not None:
+        from assignment import review
+        return review(sys.modules[__name__], args.id, args.number)
+    if args.action == "revise":
+        feedback = args.feedback_file.read_text().strip()
+        return assign(args.repo, args.number, args.dry_run, (args.branch, args.head, feedback))
     if args.action == "ci":
         return ci(args.repo, args.number)
     if args.action == "list":

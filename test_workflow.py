@@ -576,7 +576,19 @@ class Trials(unittest.TestCase):
     def test_assignment_failed_preflight_never_calls_model(self):
         self.run_assignment_case(True)
 
-    def run_assignment_case(self, fail):
+    def test_revision_uses_reviewed_css_and_preserves_first_result(self):
+        self.run_assignment_case(False, 'success')
+
+    def test_revision_stops_when_head_moves_before_generation(self):
+        self.run_assignment_case(False, 'stale')
+
+    def test_revision_stops_when_head_moves_after_verification(self):
+        self.run_assignment_case(False, 'late')
+
+    def test_revision_rejects_unchanged_candidate(self):
+        self.run_assignment_case(False, 'unchanged')
+
+    def run_assignment_case(self, fail, revision=None):
         import assignment
         import hashlib
         name = self.lifecycle_fixture()
@@ -616,6 +628,48 @@ class Trials(unittest.TestCase):
             with self.assertRaisesRegex(w.Halt, 'already reserved'):
                 self.cli('assign', 'example/site', '8')
             gen.assert_called_once()
+            if not revision:
+                return
+            initial = (dest/'result.json').read_bytes()
+            deployed = css + b'body { background: silver; }\n'
+            revised = css + b'body { background: linear-gradient(gray, white); }\n'
+            feedback = self.root/'feedback.txt'
+            feedback.write_text('More contrast')
+            head = 'c'*40
+            args = ('revise', 'example/site', '8', '--branch', 'agent/8-gradient',
+                    '--head', head, '--feedback-file', str(feedback))
+            gen.reset_mock()
+            verify.reset_mock()
+            gen.return_value = deployed if revision == 'unchanged' else revised
+            stack.enter_context(patch.object(assignment, 'stylesheet', return_value=deployed))
+            remote = stack.enter_context(patch.object(w, 'require', return_value=head))
+            self.cli(*args, '--dry-run')
+            gen.assert_not_called()
+            self.assertFalse(list(dest.glob('revision-*')))
+            if revision in ('stale', 'late'):
+                remote.side_effect = [head] * (1 if revision == 'stale' else 2) + ['d'*40]
+            if revision == 'success':
+                self.cli(*args)
+                verify.assert_called_once_with(w, home, revised, approval)
+                self.assertIn('More contrast', gen.call_args.args[3])
+                self.assertEqual(gen.call_args.args[2], deployed)
+                with self.assertRaisesRegex(w.Halt, 'already reserved'):
+                    self.cli(*args)
+            else:
+                reason = 'unchanged' if revision == 'unchanged' else 'branch moved'
+                with self.assertRaisesRegex(w.Halt, reason):
+                    self.cli(*args)
+                if revision == 'stale':
+                    gen.assert_not_called()
+            folder, = dest.glob('revision-*')
+            self.assertEqual((dest/'result.json').read_bytes(), initial)
+            record = json.loads((folder/'result.json').read_text())
+            self.assertEqual(record['reviewed_head'], head)
+            self.assertNotIn('More contrast', str(record))
+            if revision == 'success':
+                self.assertIn('-body { background: silver;', (folder/'candidate.patch').read_text())
+            else:
+                self.assertFalse((folder/'candidate.patch').exists())
 
     def test_assignment_approval_scope(self):
         import assignment
@@ -649,3 +703,21 @@ class Trials(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), hashlib.sha256(data).hexdigest())
             else:
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_local_issue_review_lists_only_matching_records(self):
+        folder = self.root/'assignment-example'
+        folder.mkdir()
+        parent = dict(repo='example/site', issue=8, stage='review', base='a'*40, time='1')
+        w.save(folder/'result.json', parent)
+        revision = folder/'revision-example'
+        revision.mkdir()
+        w.save(revision/'result.json', dict(parent, time='2', stage='interrupted', reviewed_head='b'*40))
+        with self.assertRaisesRegex(w.Halt, 'No local'):
+            self.cli('review', 'example/site', '9')
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cli('review', 'example/site', '8')
+        rows = json.loads(out.getvalue())
+        self.assertEqual([r['input_commit'] for r in rows], ['a'*40, 'b'*40])
+        self.assertIn('patch', rows[0])
+        self.assertNotIn('patch', rows[1])
+        self.assertFalse(self.calls)
