@@ -33,7 +33,12 @@ Only approve a trusted local checkout for publication. Normal Git operations
 can run local hooks and filters. By default a successful assignment pushes a
 preview branch. Use `--local-only` when manual review is needed first.
 
-## Repository defaults
+## Repository trust and defaults
+
+`./agent configure REPO` saves the GitHub repository ID, name, default branch
+and worker in `~/.agent-workflow/trusted/owner/repo.json`. Trust alone never
+authorizes an edit. New policies require the matching trust record. Older
+profiles retain their original scope until replaced.
 
 A default in `~/.agent-workflow/profiles/owner/repo.json` (lowercase) grants
 standing approval for future explicit assignments on the named branch. Only
@@ -50,7 +55,7 @@ the issue. Review the preview and patch before merging.
 Move the profile outside the profiles directory to disable it for new work.
 This does not cancel running jobs or revoke separate manual approvals.
 Review any pending publication separately. To change the default, move the
-old profile aside and run `./agent configure OWNER/REPO` again.
+old profile aside and run `./agent configure OWNER/REPO --policy` again.
 
 ## Reporting a problem
 

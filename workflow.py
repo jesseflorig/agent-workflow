@@ -376,7 +376,7 @@ def repository_data(repo, number=None):
         args = ["-F", "issue=" + str(number)]
     query = """query(%s) {
       repository(owner:$owner, name:$name) {
-        nameWithOwner visibility isArchived
+        id nameWithOwner visibility isArchived
         defaultBranchRef { name target { oid } }
         %s
       }
@@ -392,7 +392,7 @@ def repository_data(repo, number=None):
     branch = data["defaultBranchRef"]
     if not branch or not re.fullmatch("[0-9a-f]{40}", branch["target"]["oid"]):
         raise Halt("Default branch commit unavailable")
-    return dict(repo=data["nameWithOwner"], visibility=data["visibility"],
+    return dict(repo=data["nameWithOwner"], repo_id=data.get("id"), visibility=data["visibility"],
                 branch=branch["name"], base=branch["target"]["oid"]), data.get("issue")
 
 
@@ -760,7 +760,8 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    configure = sub.add_parser("configure", help="Approve a repository default without assigning an issue")
+    configure = sub.add_parser("configure", help="Trust a public repository and select its worker")
+    configure.add_argument("--policy", action="store_true", help="Approve a reusable edit scope and verifier")
     configure.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
@@ -768,7 +769,7 @@ def main():
     assignment.add_argument("number", type=int, nargs="?")
     mode = assignment.add_mutually_exclusive_group()
     mode.add_argument("--configure-default", action="store_true",
-                      help="Review and save a repository default without starting work")
+                      help="Alias for configure REPO")
     mode.add_argument("--prepare", nargs=2, metavar=("FILE", "CHECK"),
                       help="Pin a public source and verifier in an unapproved local draft")
     mode.add_argument("--approve-draft", metavar="ID",
@@ -819,9 +820,13 @@ def main():
             raise Halt("Configuration cannot use --dry-run or --local-only")
         if not sys.stdin.isatty():
             raise Halt("Configure defaults in an interactive terminal")
-        import assignment as tasks
+        import default_profile
         try:
-            return tasks.guided(sys.modules[__name__], check_repository(args.repo), False, configure=True)
+            host = sys.modules[__name__]
+            receipt = check_repository(args.repo)
+            if args.action == "configure" and args.policy:
+                return default_profile.setup_policy(host, receipt)
+            return default_profile.trust(host, receipt)
         except EOFError:
             raise Halt("Configuration cancelled") from None
     if args.action == "assign":

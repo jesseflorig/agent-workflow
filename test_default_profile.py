@@ -36,7 +36,7 @@ class DefaultProfile(unittest.TestCase):
         self.publish = enter(patch("publish.automatic", return_value=0))
         self.issue = {"title": "New setting", "body": "Add the new setting."}
         self.digest = task_spec.digest(json.dumps(list(self.issue.values())).encode())
-        self.receipt = dict(repo="example/site", branch="main", base="a"*40,
+        self.receipt = dict(repo_id="repo1", repo="example/site", branch="main", base="a"*40,
                             content_sha256=self.digest, visibility="PUBLIC")
 
         def check(repo, number, *, public_text=None):
@@ -46,10 +46,16 @@ class DefaultProfile(unittest.TestCase):
 
         enter(patch.object(w, "check_assignment", side_effect=check))
         self.argv = ["agent", "configure", "example/site"]
-        repo = dict(nameWithOwner="example/site", visibility="PUBLIC", isArchived=False,
+        repo = dict(id="repo1", nameWithOwner="example/site", visibility="PUBLIC", isArchived=False,
                     defaultBranchRef=dict(name="main", target=dict(oid="a"*40)))
         api = enter(patch.object(w, "require", return_value=json.dumps(dict(data=dict(repository=repo)))))
         enter(patch.object(sys, "argv", self.argv))
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="y") as ask:
+            w.main()
+            ask.assert_called_once_with("Trust this repository? [y/N] ")
+        self.assertFalse(default_profile.location(w, "example/site").exists())
+        assignment.read_file.assert_not_called()
+        self.argv.append("--policy")
         answers = [*self.files, "", "append", "settings", "Only settings", "Config", "approve"]
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers):
             w.main()
@@ -58,7 +64,7 @@ class DefaultProfile(unittest.TestCase):
         self.profile = default_profile.location(w, "example/site")
         self.approval = self.root / "approvals" / (self.digest + ".json")
         self.assertFalse(self.approval.exists())
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 4)
         self.assertNotIn("issue", str(api.call_args_list))
         w.check_assignment.assert_not_called()
         self.argv[1:] = ["assign", "example/site", "2"]
@@ -148,7 +154,7 @@ class DefaultProfile(unittest.TestCase):
 
     def test_alias_without_number(self):
         self.argv[3:] = ["--configure-default"]
-        with patch("sys.stdin.isatty", return_value=True), patch.object(assignment, "guided") as guided:
+        with patch("sys.stdin.isatty", return_value=True), patch.object(default_profile, "trust") as guided:
             w.main()
         guided.assert_called_once()
         self.assertNotIn("issue", guided.call_args.args[1])
@@ -160,3 +166,37 @@ class DefaultProfile(unittest.TestCase):
             w.main()
         self.assertEqual(error.exception.code, 2)
         w.check_assignment.assert_not_called()
+
+    def test_first_assignment_saves_policy_and_continues(self):
+        self.profile.rename(self.root / "old.json")
+        answers = [*self.files, "", "append", "settings", "Only settings", "Config", "approve"]
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers):
+            self.assertEqual(w.main(), 0)
+        self.assertTrue(self.profile.is_file())
+        self.publish.assert_called_once()
+
+    def test_trust_alone_does_not_authorize_a_run(self):
+        self.profile.rename(self.root / "old.json")
+        with self.assertRaises(w.Halt):
+            w.main()
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="~/profile.json") as ask:
+            with self.assertRaisesRegex(w.Halt, "top-level repository file"):
+                w.main()
+            ask.assert_called_once()
+        self.model.assert_not_called()
+        self.assertFalse(self.approval.exists())
+
+    def test_same_name_different_repository_is_not_trusted(self):
+        self.receipt["repo_id"] = "other"
+        with self.assertRaisesRegex(w.Halt, "identity"):
+            w.main()
+        self.model.assert_not_called()
+
+    def test_trust_defaults_to_no(self):
+        path = default_profile.trust_path(w, "example/site")
+        path.rename(self.root / "previous.json")
+        self.argv[1:] = ["configure", "example/site"]
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=""):
+            w.main()
+        self.assertFalse(path.exists())
+        self.model.assert_not_called()

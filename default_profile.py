@@ -2,6 +2,7 @@
 import json
 import subprocess
 
+import identities
 import assignment
 import reply_model
 import task_spec
@@ -12,17 +13,78 @@ def location(w, repo):
     return w.ROOT / "profiles" / owner / (name + ".json")
 
 
-def configure(w, receipt, data):
+def trust_path(w, repo):
+    return w.ROOT / "trusted" / (repo.lower() + ".json")
+
+
+def trusted_worker(w, receipt):
+    path = trust_path(w, receipt["repo"])
+    if path.is_symlink():
+        raise w.Halt("Expected a local trust record")
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text())
+    if (not isinstance(data, dict) or not identities.worker(data.get("worker"))
+            or receipt["visibility"] != "PUBLIC" or not receipt.get("repo_id")
+            or any(data.get(k) != receipt[k] for k in ("repo", "repo_id", "branch"))):
+        raise w.Halt("Repository identity or branch differs from the trust record")
+    return data["worker"]
+
+
+def trust(w, receipt):
+    if not receipt.get("repo_id") or receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository with a GitHub ID")
+    existing = trusted_worker(w, receipt)
+    worker = existing or assignment.choose_worker(w)
+    print("Repository:", receipt["repo"])
+    print("Visibility: Public")
+    print("Default branch:", receipt["branch"])
+    print("Worker:", worker)
+    if existing:
+        print("Already trusted.")
+        return
+    if input("Trust this repository? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("No changes made.")
+        return
+    current = w.check_repository(receipt["repo"])
+    fields = ("repo", "repo_id", "branch")
+    if any(current[k] != receipt[k] for k in fields):
+        raise w.Halt("Repository changed during configuration")
+    path = trust_path(w, receipt["repo"])
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("x") as stream:
+        json.dump(dict(worker=worker, **{k: receipt[k] for k in fields}), stream, indent=2)
+    print("Repository trusted. Assignment requires an approved edit policy.")
+
+
+def setup_policy(w, receipt, *, run_after=False, local_only=False):
+    worker = trusted_worker(w, receipt)
+    if not worker:
+        raise w.Halt("Run ./agent configure REPO to trust this repository first")
+    if location(w, receipt["repo"]).exists():
+        raise w.Halt("A default policy already exists. Review it before proceeding.")
+    assignment.check_trial(w, w.ROOT / worker)
+    return assignment.guided(w, receipt, local_only, configure=True, worker=worker, run_after=run_after)
+
+
+def configure(w, receipt, data, *, run_after=False, local_only=False):
     path = location(w, receipt["repo"])
     profile = {k: v for k, v in data.items() if k not in {
         "issue", "visibility", "base", "source_bytes", "source_sha256", "content_sha256", "title", "summary"}}
+    profile["repo_id"] = receipt["repo_id"]
     print(json.dumps(dict(profile, worker=w.worker_alias(profile["worker"])), indent=2))
     print("Review the verifier at", receipt["base"])
     print("This authorizes future assignments across commits on this branch.")
     print("Public issue text and scoped source go to a paid tool-free model. Verified edits can publish.")
+    if run_after:
+        print("This issue will run now and", "stop after verification." if local_only else "publish a draft PR.")
     if input("Type approve to save this repository default: ") != "approve":
         raise w.Halt("Configuration cancelled")
-    if w.check_repository(receipt["repo"]) != receipt:
+    current = (w.check_assignment(receipt["repo"], receipt["issue"]) if run_after
+               else w.check_repository(receipt["repo"]))
+    keys = ("repo", "repo_id", "branch", "base", "visibility", "content_sha256")
+    if (any(current.get(k) != receipt.get(k) for k in keys)
+            or trusted_worker(w, current) != data["worker"]):
         raise w.Halt("Repository changed during configuration. Review the new base.")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -42,7 +104,12 @@ def resolve(w, receipt):
     profile = json.loads(path.read_text())
     required = {"repo", "branch", "worker", "file", "check", "check_sha256",
                 "mode", "profile", "brief", "context"}
-    optional = {"check_args", "assets"}
+    optional = {"check_args", "assets", "repo_id"}
+    worker = trusted_worker(w, receipt)
+    if isinstance(profile, dict) and ("repo_id" in profile or worker):
+        if (not worker or profile.get("worker") != worker
+                or profile.get("repo_id", receipt["repo_id"]) != receipt["repo_id"]):
+            raise w.Halt("Policy requires its trusted repository and worker")
     if isinstance(profile, dict) and profile.get("mode") == "replace":
         required.update(("before", "after"))
     if (not isinstance(profile, dict) or not required <= profile.keys() <= required | optional

@@ -35,13 +35,15 @@ Live assignments require a successful scoped trial and an authenticated GitHub C
 
 For `assign` and `configure`, you can use just `REPO` for the active GitHub CLI account on github.com. For example, `./agent assign my-site 7` uses that account as the owner. Use `OWNER/REPO` for organizations or another account.
 
-**Set up a repository once.** Run the following command in a terminal, review the target file and verifier at the displayed commit, then type `approve` to save the default. Setup leaves the issue untouched.
+**Trust a repository.** Confirm the public repository, default branch and worker with `y`. Press Enter to cancel. This step saves a local preference without granting edit permissions or starting a worker.
 
 ```sh
 ./agent configure OWNER/REPO
 ```
 
-**For each issue in scope**, run one command and review the resulting draft PR.
+**Assign an issue.** The first assignment guides you through a reusable edit policy. Choose a file in the repository and a project check already on the default branch. Review the scope and verifier at the displayed commit. Type `approve` to save the policy and run the assignment. To approve the policy separately, use `./agent configure OWNER/REPO --policy`.
+
+For later issues in scope, run one command and review the resulting draft PR.
 
 ```sh
 ./agent assign OWNER/REPO ISSUE

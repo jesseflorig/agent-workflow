@@ -221,7 +221,15 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
             raise w.Halt("Live assignment requires a reviewed host approval or interactive assignment")
         else:
             try:
-                approval = guided(w, receipt, local_only)
+                if default_profile.trusted_worker(w, receipt):
+                    print("Approve a reusable policy for this repository before the first run.")
+                    default_profile.setup_policy(w, receipt, run_after=True, local_only=local_only)
+                    approval = default_profile.resolve(w, receipt)
+                    if approval is None:
+                        raise w.Halt("Missing repository policy")
+                    save_default = True
+                else:
+                    approval = guided(w, receipt, local_only)
             except EOFError:
                 raise w.Halt("Assignment cancelled") from None
     home = matching(w, receipt, approval)
@@ -420,7 +428,10 @@ def pinned(w, receipt, file, check):
         raise w.Halt("Expected a public repository")
     data = {key: receipt[key] for key in FIELDS if key in receipt}
     data.update(file=file, check=check)
-    filename(data)
+    try:
+        filename(data)
+    except ValueError:
+        raise w.Halt("Enter a top-level repository file such as README.md, without a directory.") from None
     task_spec.verifier_path(w, data, file)
     for path, key in ((file, "source"), (check, "check")):
         blob = read_file(w, receipt["repo"], receipt["base"], path)
@@ -481,9 +492,7 @@ def store_approval(w, receipt, data):
             raise w.Halt("Approval already exists. Review it before proceeding.") from None
 
 
-def guided(w, receipt, local_only, *, configure=False):
-    if receipt["visibility"] != "PUBLIC":
-        raise w.Halt("Expected a public repository")
+def choose_worker(w):
     workers = []
     for path in identities.records(w.ROOT):
         home = path.parent
@@ -494,11 +503,8 @@ def guided(w, receipt, local_only, *, configure=False):
         workers.append(home.name)
     if not workers:
         raise w.Halt("Complete a scoped trial first")
-    print("Preparing", receipt["repo"], "at", receipt["base"])
     worker = workers[0]
-    if len(workers) == 1:
-        print("Selected worker:", w.worker_alias(worker))
-    else:
+    if len(workers) > 1:
         for name in workers:
             print(w.worker_alias(name), f"({name})" if identities.LEGACY.fullmatch(name) else "")
         default = w.worker_alias(worker)
@@ -510,7 +516,21 @@ def guided(w, receipt, local_only, *, configure=False):
             if len(matches) != 1:
                 raise w.Halt("Choose a listed worker by unique alias or full ID")
             worker = matches[0]
-    data = pinned(w, receipt, input("Target file: ").strip(), input("Project check (.py): ").strip())
+    return worker
+
+
+def guided(w, receipt, local_only, *, configure=False, worker=None, run_after=False):
+    if receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository")
+    worker = worker or choose_worker(w)
+    print("Preparing", receipt["repo"], "at", receipt["base"])
+    print("Selected worker:", w.worker_alias(worker))
+    target = input("Repository file (e.g. README.md): ").strip()
+    try:
+        filename({"file": target})
+    except ValueError:
+        raise w.Halt("Enter a top-level repository file such as README.md, without a directory.") from None
+    data = pinned(w, receipt, target, input("Project check (e.g. checks/readme.py): ").strip())
     data["worker"] = worker
     data["check_args"] = shlex.split(input("Check arguments (shell quoting, optional): "))
     data["mode"] = input("Edit mode (append/replace): ").strip()
@@ -530,7 +550,7 @@ def guided(w, receipt, local_only, *, configure=False):
     validate_draft(w, receipt, data, configure=configure)
     if configure:
         import default_profile
-        return default_profile.configure(w, receipt, data)
+        return default_profile.configure(w, receipt, data, run_after=run_after, local_only=local_only)
     print(json.dumps(dict(data, worker=w.worker_alias(worker)), indent=2))
     print("Review the pinned source and verifier before approving. Model calls are billed.")
     print("Stop after local verification." if local_only else
