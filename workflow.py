@@ -47,10 +47,10 @@ def save(path, data):
     tmp.replace(path)
 
 
-def command(*args, interactive=False):
+def command(*args, interactive=False, timeout=120):
     if interactive:
         return subprocess.call(args), ""
-    p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout.strip()
 
 
@@ -345,6 +345,59 @@ def trial(path, state):
         raise
 
 
+def check_assignment(repo, number):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo or number < 1:
+        raise RuntimeError("Expected owner/repo and positive issue number")
+    owner, name = repo.split("/")
+    query = """query($owner:String!, $name:String!, $issue:Int!) {
+      repository(owner:$owner, name:$name) {
+        nameWithOwner visibility isArchived
+        defaultBranchRef { name target { oid } }
+        issue(number:$issue) {
+          number state title body updatedAt
+          assignees { totalCount }
+          closedByPullRequestsReferences { totalCount }
+        }
+      }
+    }"""
+    response = json.loads(require("gh", "api", "graphql", "--hostname", "github.com",
+                                  "-f", "query=" + query, "-f", "owner=" + owner,
+                                  "-f", "name=" + name, "-F", "issue=" + str(number)))
+    data = response["data"]["repository"]
+    if not data or data["nameWithOwner"].lower() != repo.lower():
+        raise Halt("Repository unavailable or renamed")
+    if data["isArchived"]:
+        raise Halt("Repository archived. Choose an active repository.")
+    branch, issue = data["defaultBranchRef"], data["issue"]
+    if not branch or not re.fullmatch("[0-9a-f]{40}", branch["target"]["oid"]):
+        raise Halt("Default branch commit unavailable")
+    if not issue or issue["number"] != number or issue["state"] != "OPEN":
+        raise Halt("Expected an open issue")
+    if issue["assignees"]["totalCount"] or issue["closedByPullRequestsReferences"]["totalCount"]:
+        raise Halt("Issue assigned or linked to a closing PR")
+    # Keep private issue text out of logs and receipts. Recheck before assignment.
+    digest = hashlib.sha256(json.dumps([issue["title"], issue["body"]]).encode()).hexdigest()
+    return dict(time=now(), repo=data["nameWithOwner"], visibility=data["visibility"],
+                   issue=number, updated=issue["updatedAt"], content_sha256=digest,
+                   branch=branch["name"], base=branch["target"]["oid"], stage="preview")
+
+
+def assign(repo, number, dry_run, revision=None, retry=False, resume=False, local_only=False):
+    receipt = check_assignment(repo, number)
+    import assignment
+    host = sys.modules[__name__]
+    if resume or assignment.run(host, receipt, dry_run, revision, retry):
+        if revision or local_only:
+            return 0
+        import publish
+        return publish.automatic(host, receipt, dry_run)
+    path = ROOT / ("assignment-preview-" + secrets.token_hex(6) + ".json")
+    save(path, receipt)
+    print("GitHub eligibility passed", path.name, receipt["visibility"], "base", receipt["base"][:12])
+    print("No reservation or worker access. Review overlapping work before assignment.")
+    return 0
+
+
 def ci(repo, number):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or ".." in repo or number < 1:
         raise RuntimeError("Expected owner/repo and positive PR number")
@@ -537,9 +590,56 @@ def main():
     close.add_argument("id")
     close.add_argument("--apply", action="store_true", help="Remove stopped sandboxes and scoped secrets")
     sub.add_parser("status", help="Show local trial states")
-    sub.add_parser("review").add_argument("id")
+    sync = sub.add_parser("sync", help="Refresh local PR outcomes from GitHub on demand")
+    replies = sync.add_mutually_exclusive_group()
+    replies.add_argument("--draft-reply", metavar="ANCHOR", help="Generate one sandbox model reply for a selected comment")
+    replies.add_argument("--approve-reply", metavar="KEY", help="Post one previously displayed reply after rechecking GitHub")
+    sync.add_argument("repo", nargs="?", help="Optional owner/repo and issue number")
+    sync.add_argument("number", type=int, nargs="?", help="Issue number")
+    review = sub.add_parser("review", help="Inspect a trial or local issue revision history")
+    review.add_argument("id", help="Trial ID or owner/repo")
+    review.add_argument("number", type=int, nargs="?", help="Issue number for owner/repo")
+    reject = sub.add_parser("reject", help="Defer the latest local review", allow_abbrev=False)
+    reject.add_argument("--defer", action="store_true", required=True,
+                        help="Keep the branch and evidence for later")
+    restore = sub.add_parser("restore", help="Return a deferred decision to local review",
+                             allow_abbrev=False)
+    for decision in (reject, restore):
+        decision.add_argument("repo")
+        decision.add_argument("number", type=int)
+        decision.add_argument("--branch", required=True, help="agent/ISSUE-description")
+        decision.add_argument("--head", required=True, help="Full published commit SHA")
+        decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
+    assignment = sub.add_parser("assign", help="Verify, push and open a draft PR for an approved assignment",
+                                allow_abbrev=False)
+    assignment.add_argument("repo")
+    assignment.add_argument("number", type=int)
+    mode = assignment.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true",
+                      help="Publish an existing verified assignment without another model call")
+    mode.add_argument("--retry", action="store_true",
+                            help="Retry a timed-out assignment after reviewing the prior attempt")
+    assignment.add_argument("--local-only", action="store_true", help="Stop after verification without publishing")
+    assignment.add_argument("--dry-run", action="store_true",
+                            help="Save a local preview without reserving work or starting a worker")
+    revise = sub.add_parser("revise", help="Revise an append-only assignment from a pinned preview",
+                            allow_abbrev=False)
+    revise.add_argument("repo")
+    revise.add_argument("number", type=int)
+    revise.add_argument("--branch", required=True, help="agent/ISSUE-description")
+    revise.add_argument("--head", required=True, help="Full reviewed commit SHA")
+    revise.add_argument("--feedback-file", type=Path, required=True, help="Reviewed plain text for the worker")
+    revise.add_argument("--dry-run", action="store_true", help="Validate without worker execution")
+    publish = sub.add_parser("publish", help="Push a verified commit and open a draft PR after preview success",
+                             allow_abbrev=False)
+    publish.add_argument("repo")
+    publish.add_argument("number", type=int)
+    publish.add_argument("--checkout", type=Path, required=True, help="Trusted host checkout")
+    publish.add_argument("--branch", required=True, help="agent/ISSUE-description")
+    publish.add_argument("--head", required=True, help="Full reviewed local commit SHA")
+    publish.add_argument("--dry-run", action="store_true", help="Check eligibility without pushing or creating a PR")
     check = sub.add_parser("ci", help="Capture GitHub check runs at the PR head")
     check.add_argument("repo")
     check.add_argument("number", type=int)
@@ -547,10 +647,31 @@ def main():
     if args.action == "auth":
         return host_auth(args.operation)
     ROOT.mkdir(mode=0o700, exist_ok=True)
+    if args.action == "sync":
+        import reconcile
+        return reconcile.run(sys.modules[__name__], args.repo, args.number, args.approve_reply, args.draft_reply)
     if args.action == "browser":
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
+    if args.action == "assign":
+        if args.resume and args.local_only:
+            raise Halt("--resume publishes an existing review and cannot use --local-only")
+        return assign(args.repo, args.number, args.dry_run, retry=args.retry,
+                      resume=args.resume, local_only=args.local_only)
+    if args.action == "review" and args.number is not None:
+        from assignment import review
+        return review(sys.modules[__name__], args.id, args.number)
+    if args.action in ("reject", "restore"):
+        from assignment import decide
+        return decide(sys.modules[__name__], args.repo, args.number, args.branch, args.head,
+                      restore=args.action == "restore", dry_run=args.dry_run)
+    if args.action == "revise":
+        feedback = args.feedback_file.read_text().strip()
+        return assign(args.repo, args.number, args.dry_run, (args.branch, args.head, feedback))
+    if args.action == "publish":
+        import publish
+        return publish.run(sys.modules[__name__], args)
     if args.action == "ci":
         return ci(args.repo, args.number)
     if args.action == "list":

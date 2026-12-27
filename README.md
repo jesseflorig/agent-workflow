@@ -2,7 +2,9 @@
 
 Run a supervised Codex trial on macOS. Codex fixes a broken résumé link in a disposable website, then a fresh Docker Sandbox checks the edit. The host keeps the results so you can review the run or resume after an interruption.
 
-This experimental controller works with a synthetic site only. It doesn’t edit your repository or publish pull requests.
+The demo uses a synthetic site. Live assignments require a host-approved single-file edit and a project-owned Python check pinned to the base commit. For approved GitHub issues, `./agent assign OWNER/REPO NUMBER` verifies the change, commits it in a separate worktree, pushes a preview branch and opens a draft PR after Vercel succeeds. It expects a trusted sibling checkout named after the repository and a GitHub noreply email configured in the controller.
+
+Use `--dry-run` to check eligibility or `--local-only` to stop at review. Use `--resume` to publish an existing verified assignment or recheck a pending preview without another model call. The standalone `publish` command supports manually prepared commits.
 
 ## Try it offline
 
@@ -26,3 +28,9 @@ Enter a dedicated OpenAI project key at the hidden prompt. **API usage is billed
 When Codex finishes, enter `/exit` to start verification. Use `./agent status` to find the trial ID and `./agent review TRIAL_ID` to inspect the result.
 
 [MIT license](LICENSE)
+
+## Review feedback
+
+Run `./agent sync OWNER/REPO ISSUE` to classify PR comments, submitted reviews and active inline discussions locally. Routine sync uses local rules. Select a comment with the displayed `--draft-reply ANCHOR` command to request a paid GPT-5.4 mini draft inside the assignment sandbox. Check the comment for sensitive information first. The model receives the selected public text and a short profile summary with tools disabled. It cannot inspect the repository or earlier discussion. Unchanged drafts are reused locally.
+
+Review the linked comment and draft before using the displayed `--approve-reply KEY` command. It rechecks GitHub and posts one reply as the signed-in account. If posting is interrupted, check GitHub before taking further action. A pending receipt blocks duplicate attempts.
