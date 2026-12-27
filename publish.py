@@ -1,0 +1,132 @@
+"""Host-only publication of a reviewed stylesheet commit to a preview branch."""
+import fcntl
+import hashlib
+import json
+import re
+
+import assignment
+
+
+def evidence(w, path, data):
+    verifier = data["verifier"]
+    if not re.fullmatch("peer-[0-9a-f]{12}", verifier):
+        raise w.Halt("Invalid verifier identity")
+    proof = json.loads((w.ROOT / data["worker"] / verifier / "result.json").read_text())
+    css = path.with_name("style.css").read_bytes()
+    digest = hashlib.sha256(css).hexdigest()
+    if (proof["stage"] != "passed" or proof["peer"] != verifier
+            or proof["worker"] != data["worker"] or proof["candidate"] != digest
+            or digest != data["candidate"]):
+        raise w.Halt("Candidate and verifier evidence disagree")
+    return css
+
+
+def check_checkout(w, git, data, branch, head, css):
+    repo = data["repo"]
+    urls = {f"git@github.com:{repo}", f"https://github.com/{repo}"}
+    destination = git("remote", "get-url", "--push", "--all", "origin")
+    if destination.removesuffix(".git") not in urls:
+        raise w.Halt("Expected a single GitHub push destination for the approved repository")
+    if (git("symbolic-ref", "--short", "HEAD") != branch or git("rev-parse", "HEAD") != head
+            or git("status", "--porcelain", "--untracked-files=all")):
+        raise w.Halt("Expected a clean checkout of the exact preview branch and commit")
+    parent = data.get("reviewed_head", data["base"])
+    if git("show", "-s", "--format=%P", head) != parent:
+        raise w.Halt("Expected one commit on the reviewed input")
+    # Check both the revision delta and the complete change from the approved base.
+    git("merge-base", "--is-ancestor", data["base"], head)
+    for start in {parent, data["base"]}:
+        delta = git("diff-tree", "--no-commit-id", "--raw", "-r", "--no-renames", start, head)
+        if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M\tstyle\.css", delta):
+            raise w.Halt("Only a regular style.css modification can be published")
+    git("diff", "--check", data["base"], head)
+    # Compare raw blob identities without decoding or stripping trailing whitespace.
+    blob = hashlib.sha1(b"blob %d\0" % len(css) + css).hexdigest()
+    if git("rev-parse", head + ":style.css") != blob:
+        raise w.Halt("Commit does not contain the verified stylesheet")
+    return destination
+
+
+def preview(w, repo, head):
+    def api(endpoint):
+        return json.loads(w.require("gh", "api", "--hostname", "github.com",
+                                    f"repos/{repo}/deployments{endpoint}"))
+
+    for item in api(f"?sha={head}&environment=Preview&per_page=100"):
+        if (item["sha"] != head or item["environment"] != "Preview"
+                or (item.get("creator") or {}).get("login") != "vercel[bot]"):
+            continue
+        statuses = api(f"/{int(item['id'])}/statuses?per_page=1")
+        if not statuses:
+            break
+        status = statuses[0]
+        if (status.get("creator") or {}).get("login") != "vercel[bot]":
+            break
+        if status["state"] in ("failure", "error", "inactive"):
+            return {"state": "failed"}
+        url = status.get("environment_url") or ""
+        if status["state"] == "success" and re.fullmatch(r"https://[a-zA-Z0-9-]+\.vercel\.app/?", url):
+            return {"state": "success", "url": url}
+        break
+    return {"state": "unverified"}
+
+
+def run(w, args):
+    repo, number, branch, head = args.repo, args.number, args.branch, args.head
+    assignment.validate_preview(w, number, branch, head)
+    path, data = assignment.latest_review(w, repo, number)
+    worker = data["worker"]
+    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+        raise w.Halt("Invalid review worker")
+    with (w.ROOT / worker / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if assignment.latest_review(w, repo, number) != (path, data):
+            raise w.Halt("Review changed while acquiring lock")
+        if data["stage"] != "review" or data.get("decision") == "declined":
+            raise w.Halt("Deferred reviews cannot be published")
+        if branch == data["branch"] or data.get("review_branch", branch) != branch:
+            raise w.Halt("Preview branch mismatch")
+        css = evidence(w, path, data)
+        current = w.check_assignment(repo, number)
+        assignment.matching(w, current, data)
+
+        def git(*cmd):
+            return w.require("git", "-C", str(args.checkout.resolve()), *cmd)
+
+        destination = check_checkout(w, git, data, branch, head, css)
+        ref = "refs/heads/" + branch
+        receipt = path.with_name("publication.json")
+        if receipt.exists():
+            previous = json.loads(receipt.read_text())
+            if previous["head"] != head or previous["branch"] != branch:
+                raise w.Halt("Existing publication targets another commit or branch")
+
+        def remote():
+            line = git("ls-remote", "--heads", "--refs", destination, ref)
+            if not line:
+                return None
+            sha, remote_ref = line.split()
+            if remote_ref != ref:
+                raise w.Halt("Unexpected remote ref")
+            return sha
+
+        tip = remote()
+        if tip != head and (tip != data.get("reviewed_head") or receipt.exists()):
+            raise w.Halt("Unexpected remote branch state. Reconcile before publishing.")
+        if args.dry_run:
+            print("Already published" if tip == head else "Would push", head, branch)
+            return 0
+        if tip != head:
+            git("push", "--no-follow-tags", "--recurse-submodules=no", destination, head + ":" + ref)
+            if remote() != head:
+                raise w.Halt("Remote commit unconfirmed after push")
+        record = dict(head=head, branch=branch, candidate=data["candidate"], checked=w.now())
+        if not receipt.exists():
+            w.save(receipt, dict(record, preview={"state": "unverified"}))
+        print("Published", head, branch, flush=True)
+        record["preview"] = preview(w, repo, head)
+        w.save(receipt, record)
+        print("Vercel preview", record["preview"].get("url", record["preview"]["state"]))
+        if record["preview"]["state"] == "unverified":
+            print("Repeat this command to check again. An unchanged remote head skips the push.")
+        return 0 if record["preview"]["state"] == "success" else 1

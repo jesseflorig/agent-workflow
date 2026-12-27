@@ -296,6 +296,9 @@ def review(w, repo, number):
                 entry[field] = data[field]
         if data["stage"] in ("review", "deferred"):
             entry["patch"] = str(record.with_name("candidate.patch"))
+        publication = record.with_name("publication.json")
+        if publication.exists():
+            entry["publication"] = json.loads(publication.read_text())
         rows.append(entry)
     if not rows:
         raise w.Halt("No local assignments for this issue")

@@ -616,6 +616,14 @@ def main():
     revise.add_argument("--head", required=True, help="Full reviewed commit SHA")
     revise.add_argument("--feedback-file", type=Path, required=True, help="Reviewed plain text for the worker")
     revise.add_argument("--dry-run", action="store_true", help="Validate without worker execution")
+    publish = sub.add_parser("publish", help="Push a verified CSS commit and check its Vercel preview",
+                             allow_abbrev=False)
+    publish.add_argument("repo")
+    publish.add_argument("number", type=int)
+    publish.add_argument("--checkout", type=Path, required=True, help="Trusted host checkout")
+    publish.add_argument("--branch", required=True, help="agent/ISSUE-description")
+    publish.add_argument("--head", required=True, help="Full reviewed local commit SHA")
+    publish.add_argument("--dry-run", action="store_true", help="Check eligibility without pushing")
     check = sub.add_parser("ci", help="Capture GitHub check runs at the PR head")
     check.add_argument("repo")
     check.add_argument("number", type=int)
@@ -639,6 +647,9 @@ def main():
     if args.action == "revise":
         feedback = args.feedback_file.read_text().strip()
         return assign(args.repo, args.number, args.dry_run, (args.branch, args.head, feedback))
+    if args.action == "publish":
+        import publish
+        return publish.run(sys.modules[__name__], args)
     if args.action == "ci":
         return ci(args.repo, args.number)
     if args.action == "list":

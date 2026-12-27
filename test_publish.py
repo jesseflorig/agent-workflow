@@ -1,0 +1,168 @@
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import publish
+import workflow as w
+
+
+class Publication(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.site), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, css):
+        (self.site/"style.css").write_bytes(css)
+        self.git("add", "style.css")
+        self.git("commit", "-m", "Update stylesheet")
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.site = self.root/"site"
+        self.site.mkdir()
+        self.git("init", "-b", "agent/8-gradient")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.remote = str(self.root/"remote.git")
+        self.git("init", "--bare", self.remote)
+        self.git("remote", "add", "origin", self.remote)
+        base = self.commit(b"body {}\n")
+        self.css = b"body {color: black}\n"
+        self.head = self.commit(self.css)
+        self.dest = self.root/"assignment-test"
+        self.dest.mkdir()
+        (self.dest/"style.css").write_bytes(self.css)
+        worker, peer = "trial-" + "a"*12, "peer-" + "b"*12
+        digest = hashlib.sha256(self.css).hexdigest()
+        self.data = dict(repo="example/site", issue=8, branch="main", base=base,
+                         content_sha256="f"*64, visibility="PUBLIC", worker=worker,
+                         verifier=peer, candidate=digest, time="1", stage="review")
+        self.proof = self.root/worker/peer/"result.json"
+        self.proof.parent.mkdir(parents=True)
+        w.save(self.proof, dict(worker=worker, peer=peer, candidate=digest, stage="passed"))
+        self.stack.enter_context(patch.object(w, "ROOT", self.root))
+        self.stack.enter_context(patch.object(w, "check_assignment", return_value=self.data.copy()))
+        self.stack.enter_context(patch.object(w, "require", side_effect=self.dispatch))
+        self.pushes = 0
+        self.deployments = []
+        self.statuses = []
+        self.url = "git@github.com:example/site.git"
+
+    def dispatch(self, *args):
+        if args[0] == "gh":
+            return json.dumps(self.statuses if "/statuses?" in args[-1] else self.deployments)
+        self.assertEqual(args[:2], ("git", "-C"))
+        cmd = args[3:]
+        if cmd[0] == "remote":
+            return self.url
+        if cmd[0] == "ls-remote":
+            return self.git("ls-remote", self.remote, cmd[-1])
+        if cmd[0] == "push":
+            self.assertEqual(cmd[-2], self.url)
+            cmd = (*cmd[:-2], self.remote, cmd[-1])
+            self.pushes += 1
+        return self.git(*cmd)
+
+    def cli(self, *options):
+        w.save(self.dest/"result.json", self.data)
+        with patch("sys.argv", ["agent", "publish", "example/site", "8", "--checkout", str(self.site),
+                               "--branch", "agent/8-gradient", "--head", self.head, *options]):
+            return w.main()
+
+    def test_dry_run_push_and_retry_with_delayed_preview(self):
+        receipt = self.dest/"publication.json"
+        self.assertEqual(self.cli("--dry-run"), 0)
+        self.assertEqual(self.pushes, 0)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.cli(), 1)
+        self.assertEqual(json.loads(receipt.read_text())["preview"]["state"], "unverified")
+        self.assertEqual(self.git("ls-remote", self.remote).split()[0], self.head)
+        bot = dict(login="vercel[bot]")
+        self.deployments = [dict(id=1, sha=self.head, environment="Preview", creator=bot)]
+        self.statuses = [dict(state="success", creator=bot, environment_url="https://demo.vercel.app")]
+        self.assertEqual(self.cli(), 0)
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(json.loads(receipt.read_text())["preview"]["url"], "https://demo.vercel.app")
+
+    def test_existing_branch_blocks_first_push(self):
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        with self.assertRaisesRegex(w.Halt, "remote branch"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_deferred_and_failed_evidence_block_publication(self):
+        self.data["stage"] = "deferred"
+        with self.assertRaisesRegex(w.Halt, "Deferred"):
+            self.cli()
+        self.data["stage"] = "review"
+        w.save(self.proof, dict(stage="failed"))
+        with self.assertRaisesRegex(w.Halt, "evidence"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_wrong_remote_and_dirty_tree(self):
+        url = self.url
+        self.url = "git@github.com:other/site.git"
+        with self.assertRaisesRegex(w.Halt, "destination"):
+            self.cli()
+        self.url = url
+        (self.site/"extra").write_text("unexpected")
+        with self.assertRaisesRegex(w.Halt, "clean checkout"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_earlier_unrelated_change_blocks_revision(self):
+        (self.site/"other").write_text("unexpected")
+        self.git("add", "other")
+        self.data["reviewed_head"] = self.commit(b"body {color: gray}\n")
+        self.head = self.commit(self.css)
+        with self.assertRaisesRegex(w.Halt, "regular style"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_commit_must_match_verified_bytes(self):
+        self.data["reviewed_head"] = self.head
+        self.head = self.commit(b"body {color: green}\n")
+        with self.assertRaisesRegex(w.Halt, "verified stylesheet"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_preview_ignores_wrong_sha_and_untrusted_urls(self):
+        bot = dict(login="vercel[bot]")
+        self.deployments = [dict(id=1, sha=self.head, environment="Preview", creator=bot)]
+        self.statuses = [dict(state="success", creator=bot, environment_url="https://bad.vercel.app.invalid")]
+        self.assertEqual(publish.preview(w, "example/site", self.head), {"state": "unverified"})
+        self.statuses[0]["state"] = "failure"
+        self.assertEqual(publish.preview(w, "example/site", self.head)["state"], "failed")
+        self.assertEqual(publish.preview(w, "example/site", "0"*40)["state"], "unverified")
+
+    def test_revision_rejects_extra_commits(self):
+        self.git("push", "origin", "HEAD:refs/heads/agent/8-gradient")
+        parent = self.head
+        self.data.update(review_branch="agent/8-gradient", reviewed_head=parent)
+        self.head = self.commit(b"body {color: navy}\n")
+        self.head = self.commit(self.css)
+        with self.assertRaisesRegex(w.Halt, "one commit"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
+    def test_revision_recovers_after_status_error(self):
+        self.data.update(review_branch="agent/8-gradient", reviewed_head=self.data["base"])
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        with patch.object(publish, "preview", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.cli()
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(self.cli(), 1)
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(self.git("ls-remote", self.remote).split()[0], self.head)
