@@ -85,7 +85,7 @@ def tracked_review(w, repo, number):
     return max(published, key=lambda item: item[1]["time"])
 
 
-def sync_one(w, path, data, approval=None):
+def sync_one(w, path, data, approval=None, draft=None):
     if not re.fullmatch("trial-[0-9a-f]{12}", data["worker"]):
         raise w.Halt("Invalid worker identity")
     with (w.ROOT / data["worker"] / "lock").open("a") as lock:
@@ -108,7 +108,7 @@ def sync_one(w, path, data, approval=None):
         if not pr:
             return "published without a tracked PR"
         result = snapshot(w, data, publication, pr["number"])
-        feedback.handle(w, path, data, result, approval)
+        feedback.handle(w, path, data, result, approval, draft)
         w.save(path.with_name("sync.json"), result)
         unresolved = str(result["unresolved"]) + ("+" if result["partial_threads"] else "")
         local = " (locally deferred)" if data["stage"] == "deferred" else ""
@@ -117,7 +117,9 @@ def sync_one(w, path, data, approval=None):
                 f"reviews {result['reviews']}, unresolved threads {unresolved}")
 
 
-def run(w, repo=None, number=None, approval=None):
+def run(w, repo=None, number=None, approval=None, draft=None):
+    if draft is not None and (not repo or not re.fullmatch(r"(?:issuecomment-|pullrequestreview-|discussion_r)[0-9]+", draft)):
+        raise w.Halt("Specify one repository, issue and comment anchor")
     if approval is not None and (not repo or not re.fullmatch("[0-9a-f]{20}", approval)):
         raise w.Halt("Specify one repository, issue and reply key")
     if (repo is None) != (number is None):
@@ -136,7 +138,7 @@ def run(w, repo=None, number=None, approval=None):
     for name, issue in sorted(targets):
         try:
             path, data = tracked_review(w, name, issue)
-            status = sync_one(w, path, data, approval)
+            status = sync_one(w, path, data, approval, draft)
         except (w.Halt, RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
             status = "sync failed: " + (str(error) if isinstance(error, w.Halt) else type(error).__name__)
             failed = True

@@ -67,6 +67,11 @@ class Sync(unittest.TestCase):
                     body="Move PDF to the Resume title instead? private text")
         self.pr["comments"]["nodes"] = [node, dict(node, author={"__typename": "Bot"})]
         self.assertEqual(self.cli("sync", self.repo, "4"), 0)
+        self.assertNotIn("reply", json.loads(self.snapshot.read_text())["feedback"][0])
+        with patch("reply_model.generate", return_value="Keep Resume (PDF) visible.") as gen:
+            for _ in range(2):
+                self.assertEqual(self.cli("sync", self.repo, "4", "--draft-reply", "issuecomment-123"), 0)
+            gen.assert_called_once_with(w, self.data, node["body"])
         item, = json.loads(self.snapshot.read_text())["feedback"]
         self.assertEqual(item["kind"], "question")
         self.assertIn("Resume (PDF)", item["reply"])
@@ -85,6 +90,13 @@ class Sync(unittest.TestCase):
         self.assertIn("repos/example/site/issues/9/comments", self.command.call_args.args)
         self.assertIn("#issuecomment-123", str(self.command.call_args))
 
+    def test_superseded_model_draft_requires_fresh_approval(self):
+        _, key = self.question()
+        with patch("reply_model.DRAFT_VERSION", 999), patch("reply_model.generate") as generate:
+            self.assertEqual(self.cli("sync", self.repo, "4", "--approve-reply", key), 1)
+            generate.assert_not_called()
+        self.command.assert_not_called()
+
     def test_changed_or_incomplete_feedback_blocks_post(self):
         node, key = self.question()
         args = ("sync", self.repo, "4", "--approve-reply", key)
@@ -102,7 +114,8 @@ class Sync(unittest.TestCase):
         self.pr["comments"]["nodes"] = []
         self.pr["reviewThreads"]["nodes"][0]["comments"] = dict(
             nodes=[dict(node, databaseId=22, body="Please update this"), node])
-        self.cli("sync", self.repo, "4")
+        with patch("reply_model.generate", return_value="A different answer"):
+            self.cli("sync", self.repo, "4", "--draft-reply", "discussion_r123")
         first, second = json.loads(self.snapshot.read_text())["feedback"]
         self.assertEqual(first["kind"], "revision")
         self.command.side_effect = None

@@ -31,6 +31,6 @@ When Codex finishes, enter `/exit` to start verification. Use `./agent status` t
 
 ## Review feedback
 
-Run `./agent sync OWNER/REPO ISSUE` to classify PR comments, submitted reviews and active inline discussions locally. Sync uses simple rules and fixed drafts for supported questions and clarification requests. Other questions need a human answer. No model call or code change occurs.
+Run `./agent sync OWNER/REPO ISSUE` to classify PR comments, submitted reviews and active inline discussions locally. Routine sync uses local rules. Select a comment with the displayed `--draft-reply ANCHOR` command to request a paid GPT-5.4 mini draft inside the assignment sandbox. Check the comment for sensitive information first. The model receives the selected public text and a short profile summary with tools disabled. It cannot inspect the repository or earlier discussion. Unchanged drafts are reused locally.
 
 Review the linked comment and draft before using the displayed `--approve-reply KEY` command. It rechecks GitHub and posts one reply as the signed-in account. If posting is interrupted, check GitHub before taking further action. A pending receipt blocks duplicate attempts.

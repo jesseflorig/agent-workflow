@@ -1,7 +1,9 @@
-"""Classify untrusted GitHub text locally. Only fixed, reviewed prose may be posted."""
+"""Classify untrusted GitHub text locally. Draft only selected feedback and require approval."""
 import hashlib
 import json
 import re
+
+import reply_model
 
 
 def classify(text, state=None):
@@ -13,20 +15,6 @@ def classify(text, state=None):
     if state == "APPROVED" or text.lower().strip(".!") in ("approved", "lgtm", "looks good"):
         return "approval"
     return "ambiguous"
-
-
-def response(data, kind, text):
-    if kind == "question" and data.get("profile") == "resume-label" and all(
-            re.search(r"\b" + word + r"\b", text, re.I) for word in ("pdf", "title", "resume")):
-        return (f"I recommend keeping **Resume (PDF)** visible. Moving PDF to `title` would shorten "
-                f"the label, but it would miss issue #{data['issue']}’s visible-label requirement. "
-                "The link text would still give the link the accessible name “Resume”. A tooltip "
-                "can be hard to access by keyboard or touch, and screen readers may omit it. "
-                "Changing the title would also break the current `a[title=\"Resume\"]:hover` selector. "
-                "See [W3C guidance on link titles](https://www.w3.org/WAI/WCAG22/Techniques/html/H33).")
-    if kind == "ambiguous":
-        return "Could you clarify the outcome you want and whether you’re asking for a code change?"
-    return None
 
 
 def collect(data, pr):
@@ -55,24 +43,43 @@ def collect(data, pr):
                     partial = True
                     continue
                 item["root"] = int(root)
-            reply = response(data, kind, text)
-            if reply:
-                binding = [data["repo"], data["issue"], pr["number"], pr["headRefOid"],
-                           anchor, item.get("root"), node["updatedAt"], text, reply]
-                key = hashlib.sha256(json.dumps(binding).encode()).hexdigest()[:20]
-                item.update(key=key, reply=reply)
+            binding = [data["repo"], data["issue"], pr["number"], pr["headRefOid"],
+                       anchor, item.get("root"), node["updatedAt"], state, text]
+            item["binding"] = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+            item["_text"] = text
             items.append(item)
     return items, partial
 
 
-def handle(w, path, data, result, approval):
+def handle(w, path, data, result, approval, draft=None):
     sent_path = path.with_name("replies.json")
     sent = json.loads(sent_path.read_text()) if sent_path.exists() else {}
     eligible = (result["state"] == result["issue_state"] == "OPEN" and data["stage"] == "review")
     items = result.get("feedback", []) if eligible else []
     previous = path.with_name("sync.json")
+    prior = json.loads(previous.read_text()) if previous.exists() else {}
+    cached = {i["binding"]: i for i in prior.get("feedback", []) if "binding" in i and "reply" in i
+              and (i.get("version") == reply_model.DRAFT_VERSION or i.get("key") in sent)}
+    if draft and (result.get("partial_feedback") or not any(
+            i["anchor"] == draft and i["kind"] != "approval" for i in items)):
+        raise w.Halt("Expected one current comment on an open, fully synced PR")
+    for item in result.get("feedback", []):
+        text = item.pop("_text")
+        binding = item["binding"]
+        if not eligible:
+            continue
+        if binding in cached and cached[binding].get("key") in sent:
+            item.update(cached[binding])
+            continue
+        if binding in cached:
+            reply = reply_model.validate(w, cached[binding]["reply"])
+        elif draft == item["anchor"]:
+            reply = reply_model.generate(w, data, text)
+        else:
+            continue
+        key = hashlib.sha256(json.dumps([binding, reply]).encode()).hexdigest()[:20]
+        item.update(reply=reply, key=key, version=reply_model.DRAFT_VERSION)
     if approval:
-        prior = json.loads(previous.read_text()) if previous.exists() else {}
         matches = [i for i in items if i.get("key") == approval]
         if (len(matches) != 1 or matches[0] not in prior.get("feedback", [])
                 or approval in sent or result.get("partial_feedback")):
@@ -105,7 +112,5 @@ def handle(w, path, data, result, approval):
             print("Draft:", item["reply"])
             if not result["partial_feedback"]:
                 print(f"To post: ./agent sync {data['repo']} {data['issue']} --approve-reply {key}")
-        elif item["kind"] == "question":
-            print("Needs a human answer")
-        elif item["kind"] == "revision":
-            print("Review requested changes before revising")
+        elif item["kind"] != "approval" and not result["partial_feedback"]:
+            print(f"To draft: ./agent sync {data['repo']} {data['issue']} --draft-reply {item['anchor']}")

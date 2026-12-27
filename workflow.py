@@ -591,7 +591,9 @@ def main():
     close.add_argument("--apply", action="store_true", help="Remove stopped sandboxes and scoped secrets")
     sub.add_parser("status", help="Show local trial states")
     sync = sub.add_parser("sync", help="Refresh local PR outcomes from GitHub on demand")
-    sync.add_argument("--approve-reply", metavar="KEY", help="Post one previously displayed reply after rechecking GitHub")
+    replies = sync.add_mutually_exclusive_group()
+    replies.add_argument("--draft-reply", metavar="ANCHOR", help="Generate one sandbox model reply for a selected comment")
+    replies.add_argument("--approve-reply", metavar="KEY", help="Post one previously displayed reply after rechecking GitHub")
     sync.add_argument("repo", nargs="?", help="Optional owner/repo and issue number")
     sync.add_argument("number", type=int, nargs="?", help="Issue number")
     review = sub.add_parser("review", help="Inspect a trial or local issue revision history")
@@ -647,7 +649,7 @@ def main():
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if args.action == "sync":
         import reconcile
-        return reconcile.run(sys.modules[__name__], args.repo, args.number, args.approve_reply)
+        return reconcile.run(sys.modules[__name__], args.repo, args.number, args.approve_reply, args.draft_reply)
     if args.action == "browser":
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
