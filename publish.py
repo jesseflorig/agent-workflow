@@ -96,12 +96,26 @@ def find_draft(w, data, branch, head, expected=None):
     return dict(number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}")
 
 
+def browser_passed(path, data):
+    receipt = path.with_name("browser.json")
+    if not receipt.is_file():
+        return False
+    return json.loads(receipt.read_text()) == {
+        "base": data["base"], "candidate": data["candidate"],
+        "widths": [320, 607, 608, 1024], "name": "Resume (PDF)", "overflow": 0,
+    }
+
+
 def draft_text(data, head, url):
     if data.get("profile") == "resume-label":
         title = "Identify the résumé as a PDF in the navigation"
         details = ("The verifier confirmed the label is now Resume (PDF) and reversing that change "
-                   "reproduces the original HTML exactly. The local PDF resolved at the pinned commit. "
-                   "Check the accessible name and horizontal overflow at 320, 607, 608 and 1024 CSS pixels.")
+                   "reproduces the original HTML exactly. The local PDF resolved at the pinned commit. ")
+        if data.get("browser_passed"):
+            details += ("Chrome reported the accessible name “Resume (PDF)” and zero horizontal "
+                        "overflow at 320, 607, 608 and 1024 CSS pixels.")
+        else:
+            details += "Check the accessible name and horizontal overflow at 320, 607, 608 and 1024 CSS pixels."
     elif data.get("profile") == "source-link":
         title = "Point the footer Source link directly to the canonical repository"
         details = "The verifier checked all eight links and confirmed only the Source destination changed."
@@ -149,6 +163,8 @@ def run(w, args):
             if prior["content_sha256"] == data["content_sha256"]:
                 assignment.check_synced_state(w, record_path)
         content = evidence(w, path, data)
+        if data.get("profile") == "resume-label":
+            data = dict(data, browser_passed=browser_passed(path, data))
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
 

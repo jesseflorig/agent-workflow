@@ -13,6 +13,21 @@ import workflow as w
 
 
 class Publication(unittest.TestCase):
+    def test_browser_results_bound_to_base_and_candidate(self):
+        data = dict(profile="resume-label", issue=5, base="base", candidate="digest")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.json"
+            self.assertFalse(publish.browser_passed(path, data))
+            receipt = dict(base="base", candidate="digest", name="Resume (PDF)",
+                           overflow=0, widths=[320, 607, 608, 1024])
+            for change in ({}, {"base": "old"}, {"candidate": "other"}, {"overflow": 1},
+                           {"widths": [320]}, {"name": "Resume"}):
+                path.with_name("browser.json").write_text(json.dumps({**receipt, **change}))
+                passed = publish.browser_passed(path, data)
+                self.assertEqual(passed, not change)
+                _, body = publish.draft_text(dict(data, browser_passed=passed), "head", "url")
+                self.assertEqual("zero horizontal overflow" in body, passed)
+
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.site), *args], check=True,
                               capture_output=True, text=True).stdout.strip()
