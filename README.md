@@ -31,12 +31,12 @@ To replace a legacy `trial-*` worker, run `./agent start --scoped-key` and compl
 
 Live assignments require a successful scoped trial and an authenticated GitHub CLI. Publication expects a trusted sibling checkout named after the repository, a GitHub noreply email configured in the controller and Vercel previews.
 
-For `assign` and `configure`, you can use just `REPO` for the active GitHub CLI account on github.com. For example, `./agent assign my-site 7` uses that account as the owner. Use `OWNER/REPO` for organizations or another account.
+For `assign` and `add`, you can use just `REPO` for the active GitHub CLI account on github.com. For example, `./agent assign my-site 7` uses that account as the owner. Use `OWNER/REPO` for organizations or another account.
 
 **Trust the repository once.** Confirm the repository, branch and worker with `y`. Existing users can rerun setup to switch from a single-file profile.
 
 ```sh
-./agent configure OWNER/REPO
+./agent add OWNER/REPO
 ./agent assign OWNER/REPO ISSUE
 ```
 

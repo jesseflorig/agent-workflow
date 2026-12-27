@@ -45,7 +45,7 @@ class DefaultProfile(unittest.TestCase):
             return dict(self.receipt, issue=number)
 
         enter(patch.object(w, "check_assignment", side_effect=check))
-        self.argv = ["agent", "configure", "example/site"]
+        self.argv = ["agent", "add", "example/site"]
         repo = dict(id="repo1", nameWithOwner="example/site", visibility="PUBLIC", isArchived=False,
                     defaultBranchRef=dict(name="main", target=dict(oid="a"*40)))
         api = enter(patch.object(w, "require", return_value=json.dumps(dict(data=dict(repository=repo)))))
@@ -196,7 +196,7 @@ class DefaultProfile(unittest.TestCase):
     def test_trust_defaults_to_no(self):
         path = default_profile.trust_path(w, "example/site")
         path.rename(self.root / "previous.json")
-        self.argv[1:] = ["configure", "example/site"]
+        self.argv[1:] = ["add", "example/site"]
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=""):
             w.main()
         self.assertFalse(path.exists())

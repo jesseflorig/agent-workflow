@@ -22,7 +22,7 @@ repository-wide changes in public repositories. Keep production data and untrust
 
 ## Repository trust
 
-`./agent configure REPO` saves the GitHub repository ID, name, default branch
+`./agent add REPO` saves the GitHub repository ID, name, default branch
 and worker in `~/.agent-workflow/trusted/owner/repo.json`. Each explicit
 assignment can edit any files, including CI workflows, deployment settings
 and executable code. Older single-file approvals remain bound to their

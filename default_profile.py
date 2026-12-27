@@ -78,7 +78,7 @@ def readme_profile(receipt, worker):
 def setup_policy(w, receipt, *, run_after=False, local_only=False):
     worker = trusted_worker(w, receipt)
     if not worker:
-        raise w.Halt("Run ./agent configure REPO to trust this repository first")
+        raise w.Halt("Run ./agent add REPO to trust this repository first")
     if repository_worker(w, receipt):
         raise w.Halt("Repository-wide assignments are already enabled")
     if location(w, receipt["repo"]).exists():

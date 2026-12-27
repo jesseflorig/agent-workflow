@@ -760,16 +760,16 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    configure = sub.add_parser("configure", help="Trust a public repository and select its worker")
-    configure.add_argument("--policy", action="store_true", help=argparse.SUPPRESS)
-    configure.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
+    add = sub.add_parser("add", help="Trust a public repository and select its worker")
+    add.add_argument("--policy", action="store_true", help=argparse.SUPPRESS)
+    add.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
     assignment.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment.add_argument("number", type=int, nargs="?")
     mode = assignment.add_mutually_exclusive_group()
     mode.add_argument("--configure-default", action="store_true",
-                      help="Alias for configure REPO")
+                      help="Alias for add REPO")
     mode.add_argument("--prepare", nargs=2, metavar=("FILE", "CHECK"),
                       help="Pin a public source and verifier in an unapproved local draft")
     mode.add_argument("--approve-draft", metavar="ID",
@@ -803,7 +803,7 @@ def main():
     args = parser.parse_args()
     if args.action == "assign" and args.number is None and not args.configure_default:
         assignment.error("an issue number is required for assignment")
-    if args.action in ("assign", "configure"):
+    if args.action in ("assign", "add"):
         args.repo = resolve_repo(args.repo)
     if args.action == "auth":
         return host_auth(args.operation)
@@ -815,16 +815,16 @@ def main():
         ok = browser_pass(json.loads(args.results.read_text()))
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
-    if args.action == "configure" or (args.action == "assign" and args.configure_default):
+    if args.action == "add" or (args.action == "assign" and args.configure_default):
         if args.action == "assign" and (args.dry_run or args.local_only):
             raise Halt("Configuration cannot use --dry-run or --local-only")
         if not sys.stdin.isatty():
-            raise Halt("Configure defaults in an interactive terminal")
+            raise Halt("Add repositories in an interactive terminal")
         import default_profile
         try:
             host = sys.modules[__name__]
             receipt = check_repository(args.repo)
-            if args.action == "configure" and args.policy:
+            if args.action == "add" and args.policy:
                 return default_profile.setup_policy(host, receipt)
             return default_profile.trust(host, receipt)
         except EOFError:
