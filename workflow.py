@@ -7,6 +7,7 @@ import hashlib
 import getpass
 import warnings
 import json
+import identities
 import os
 import time
 from pathlib import Path
@@ -184,7 +185,7 @@ def check_scope(name, verifier=False):
 
 
 def authorize_worker(name):
-    if not re.fullmatch(r"trial-[0-9a-f]{12}", name):
+    if not identities.worker(name):
         raise Halt("Invalid worker identity")
     check_scope(name)
     if openai_entry(name):
@@ -336,6 +337,8 @@ def trial(path, state):
         passed = rc == 0 and candidate["index.html"] == expected
         stage = "passed" if passed else ("exhausted" if state["attempts"] >= 3 else "correction")
         record(stage, test_exit=rc, exact=candidate["index.html"] == expected)
+        if passed:
+            retire_verifier(home, verifier, path, state)
         return 0 if passed else 1
     except (KeyboardInterrupt, RuntimeError, subprocess.TimeoutExpired, OSError) as error:
         record("paused", during=state["stage"], reason=type(error).__name__)
@@ -522,10 +525,13 @@ def inventory(home, rows):
                 if not re.fullmatch(name + "-v-[0-9a-f]{8}", verifier):
                     raise Halt("Invalid verifier record")
                 expected[verifier] = home / verifier
-    for path in sorted(home.glob("peer-*/result.json")):
+    for path in sorted(home.glob("*/result.json")):
+        if not path.parent.name.startswith(("peer-", "verify-", "isolation-")):
+            continue
         data = json.loads(path.read_text())
         peer = path.parent.name
-        if (not re.fullmatch("peer-[0-9a-f]{12}", peer) or
+        if (not (identities.PEER.fullmatch(peer) or identities.VERIFY.fullmatch(peer)
+                 or identities.ISOLATION.fullmatch(peer)) or
                 data["worker"] != name or data["peer"] != peer):
             raise Halt("Invalid peer record")
         expected[peer] = path.parent / "worker"
@@ -543,11 +549,7 @@ def inventory(home, rows):
     return {key: found.get(key) for key in expected}
 
 
-def worker_alias(worker):
-    """Stable display name only. Sandbox operations always use the full ID."""
-    trees = ("ash", "birch", "cedar", "elm", "fir", "hazel", "holly", "juniper",
-             "larch", "maple", "oak", "pine", "redwood", "spruce", "walnut", "willow")
-    return f"codex-{trees[int(worker[6], 16)]}-{int(worker[7:], 16) % 1000:03d}"
+worker_alias = identities.display
 
 
 def peer_labels():
@@ -575,10 +577,8 @@ def list_sandboxes(show_all=False):
     rows = json.loads(sbx("ls", "--json"))
     labels = peer_labels()
     hidden = visible = 0
-    for path in sorted(ROOT.glob("trial-*/state.json")):
+    for path in identities.records(ROOT):
         home = path.parent
-        if not re.fullmatch("trial-[a-f0-9]{12}", home.name):
-            continue
         group = []
         for key, row in inventory(home, rows).items():
             if not row and not show_all:
@@ -594,7 +594,7 @@ def list_sandboxes(show_all=False):
         if group:
             if visible:
                 print()
-            print("Trial", worker_alias(home.name), f"({home.name})")
+            print("Worker", worker_alias(home.name))
 
             def display_order(entry):
                 repo, label, _, key = entry
@@ -615,6 +615,37 @@ def list_sandboxes(show_all=False):
     if hidden:
         print(f"Hidden absent sandboxes: {hidden}. Use ./agent list --all to include them.")
     return 0
+
+
+def retire_verifier(home, name, proof, expected):
+    """Only the just-passed disposable sandbox is eligible. Keep the host proof."""
+    try:
+        if (name == home.name or expected.get("stage") != "passed" or proof.is_symlink()
+                or json.loads(proof.read_text()) != expected):
+            raise Halt("Unconfirmed verifier evidence")
+        if identities.VERIFY.fullmatch(name):
+            if (proof != home / name / "result.json" or expected.get("peer") != name
+                    or expected.get("worker") != home.name):
+                raise Halt("Unexpected verifier proof")
+        elif (not re.fullmatch(re.escape(home.name) + "-v-[a-f0-9]{8}", name)
+              or proof.parent != home or expected.get("id") != home.name
+              or expected["events"][-2].get("verifier") != name):
+            raise Halt("Unexpected trial proof")
+
+        def current():
+            return inventory(home, json.loads(sbx("ls", "--json")))[name]
+
+        row = current()
+        if not row or not row.get("id") or row["status"] != "stopped":
+            raise Halt("Verifier not stopped")
+        fresh = current()
+        if not fresh or fresh.get("id") != row["id"] or fresh["status"] != "stopped":
+            raise Halt("Verifier identity changed")
+        sbx("rm", "--force", name)
+        if current() is not None:
+            raise Halt("Removal not confirmed")
+    except (Halt, RuntimeError, OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+        print("Verifier cleanup unconfirmed. Inspect", name, file=sys.stderr)
 
 
 def lifecycle(home, action, apply=False):
@@ -826,21 +857,20 @@ def main():
         return list_sandboxes(args.all)
     if args.action == "status":
         for path in sorted(p for key in ("state", "reuse", "recover")
-                           for p in ROOT.glob(f"trial-*/{key}.json")):
+                           for p in identities.records(ROOT, key)):
             state = json.loads(path.read_text())
             print(state["id"], state["fixture"], state["stage"], "attempts", state["attempts"])
         return 0
     if args.action == "start":
-        name = "trial-" + secrets.token_hex(6)
+        name = identities.reserve(ROOT)
         home = ROOT / name
-        home.mkdir()
         (home / "marker").write_text("synthetic")
         populate(home / "worker", FILES)
         state = dict(id=name, kit=KIT, fixture="resume-link-v1", attempts=0,
                      stage="new", events=[], started=now())
         save(home / "state.json", state)
     else:
-        if not re.fullmatch("trial-[a-f0-9]{12}", args.id):
+        if not identities.worker(args.id):
             raise RuntimeError("Invalid trial ID")
         home = ROOT / args.id
     path = home / "state.json"

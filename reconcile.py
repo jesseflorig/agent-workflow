@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import identities
 import re
 import subprocess
 
@@ -86,7 +87,7 @@ def tracked_review(w, repo, number):
 
 
 def sync_one(w, path, data, approval=None, draft=None):
-    if not re.fullmatch("trial-[0-9a-f]{12}", data["worker"]):
+    if not identities.worker(data["worker"]):
         raise w.Halt("Invalid worker identity")
     with (w.ROOT / data["worker"] / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import identities
 import re
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ def evidence(w, path, data):
                        ("worker", "file", "profile", "title", "summary", "report"))):
             raise w.Halt("Publication approval changed")
     verifier = data["verifier"]
-    if not re.fullmatch("peer-[0-9a-f]{12}", verifier):
+    if not (identities.PEER.fullmatch(verifier) or identities.VERIFY.fullmatch(verifier)):
         raise w.Halt("Invalid verifier identity")
     proof = json.loads((w.ROOT / data["worker"] / verifier / "result.json").read_text())
     content = path.with_name(assignment.filename(data)).read_bytes()
@@ -206,7 +207,7 @@ def run(w, args, expected_review=None):
     if expected_review and expected_review != (path, data):
         raise w.Halt("Assignment changed before publication")
     worker = data["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+    if not identities.worker(worker):
         raise w.Halt("Invalid review worker")
     with (w.ROOT / worker / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

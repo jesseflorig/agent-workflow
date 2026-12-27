@@ -23,7 +23,11 @@ Read the [security policy](SECURITY.md) first. Start Docker Sandboxes with the [
 
 Run `./agent start --scoped-key` to try a disposable website repair. Enter a dedicated OpenAI project key at the hidden prompt. **Model calls are billed.** The worker retains its scoped key after stopping. When Codex finishes, enter `/exit` to start verification.
 
-Use `./agent list` to see repository, role, status and sandbox ID grouped by trial. Setup accepts a unique worker alias such as `codex-maple-001` or the full sandbox ID. Add `--all` to include absent sandboxes. Use `./agent review TRIAL_ID` to inspect a trial.
+New workers get a persistent name such as `codex-maple-691`. Run `./agent list` to see each worker and its sandboxes, or `./agent review WORKER_ID` for the trial record. Add `--all` to the list command to include absent sandboxes.
+
+Successful trial and issue verifiers are removed after verification evidence is saved. Failed verifiers remain available for troubleshooting. The controller keeps local records under `~/.agent-workflow`.
+
+To replace a legacy `trial-*` worker, run `./agent start --scoped-key` and complete the trial. Once a new scoped worker passes, legacy workers stop accepting assignments. Reconfigure any profiles that reference the previous ID. Historical receipts stay readable. The previous sandbox and key remain until you explicitly close it.
 
 ## Work on a GitHub issue
 

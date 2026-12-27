@@ -4,6 +4,7 @@ import difflib
 import fcntl
 import hashlib
 import json
+import identities
 import os
 import re
 import secrets
@@ -28,7 +29,7 @@ def matching(w, receipt, approval):
 
 def worker_home(w, approval):
     name = approval["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", name):
+    if not identities.worker(name):
         raise w.Halt("Invalid worker")
     return w.ROOT / name
 
@@ -91,9 +92,9 @@ def generate(w, name, content, brief, *, revise=False, file="input.txt", mode="a
     return base64.b64decode("".join(encoded.split()), validate=True)
 
 
-def verify(w, home, candidate, approval, check):
+def verify(w, home, candidate, approval, check, revision=0):
     # Use the existing peer lifecycle so list, stop and prune cover this verifier.
-    peer = "peer-" + secrets.token_hex(6)
+    peer = identities.verifier(approval["repo"], approval["issue"], revision)
     root = home / peer
     root.mkdir()
     (root / "marker").write_text("verification")
@@ -186,6 +187,12 @@ def retry_history(w, dest, receipt, approval):
 
 
 def check_trial(w, home):
+    if identities.LEGACY.fullmatch(home.name):
+        for path in identities.records(w.ROOT):
+            if identities.WORKER.fullmatch(path.parent.name):
+                replacement = json.loads(path.read_text())
+                if replacement.get("stage") == "passed" and replacement.get("scoped_key"):
+                    raise w.Halt("Legacy worker retired for assignments. Select a new worker and refresh the profile.")
     state = json.loads((home / "state.json").read_text())
     if state["stage"] != "passed" or not state.get("scoped_key"):
         raise w.Halt("Expected a passed scoped trial")
@@ -289,13 +296,20 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
             if candidate == baseline:
                 raise w.Halt("Worker returned an unchanged file")
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
-            peer = verify(w, home, candidate, approval, check)
+            sequence = len(list(dest.parent.glob("revision-*/result.json"))) if revision else 0
+            peer = verify(w, home, candidate, approval, check, sequence)
             recheck()
             patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
                                          "a/" + file, "b/" + file)
             (dest / "candidate.patch").write_text("".join(patch))
             (dest / file).write_bytes(candidate)
             record("review", verifier=peer)
+            proof = home / peer / "result.json"
+            if proof.is_file():
+                evidence = json.loads(proof.read_text())
+                if (evidence["candidate"] == receipt["candidate"] and evidence["contract"] == receipt["contract"]
+                        and task_spec.digest((dest / file).read_bytes()) == receipt["candidate"]):
+                    w.retire_verifier(home, peer, proof, evidence)
             return True
         except BaseException as error:
             record("interrupted", last_stage=receipt["stage"], error=type(error).__name__)
@@ -332,7 +346,7 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
     validate_preview(w, number, branch, head)
     path, previous = latest_review(w, repo, number)
     worker = previous["worker"]
-    if not re.fullmatch("trial-[0-9a-f]{12}", worker):
+    if not identities.worker(worker):
         raise w.Halt("Invalid review worker")
     with (w.ROOT / worker / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -471,10 +485,8 @@ def guided(w, receipt, local_only, *, configure=False):
     if receipt["visibility"] != "PUBLIC":
         raise w.Halt("Expected a public repository")
     workers = []
-    for path in sorted(w.ROOT.glob("trial-*/state.json")):
+    for path in identities.records(w.ROOT):
         home = path.parent
-        if not re.fullmatch("trial-[0-9a-f]{12}", home.name):
-            continue
         try:
             check_trial(w, home)
         except w.Halt:
@@ -488,7 +500,7 @@ def guided(w, receipt, local_only, *, configure=False):
         print("Selected worker:", w.worker_alias(worker))
     else:
         for name in workers:
-            print(w.worker_alias(name), f"({name})")
+            print(w.worker_alias(name), f"({name})" if identities.LEGACY.fullmatch(name) else "")
         default = w.worker_alias(worker)
         if sum(w.worker_alias(name) == default for name in workers) > 1:
             default = worker

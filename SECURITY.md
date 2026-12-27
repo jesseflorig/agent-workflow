@@ -14,8 +14,11 @@ single-file changes in public repositories. Keep production data and untrusted r
   credential restrictions. Passing these checks cannot establish complete isolation.
 - Host evidence under `~/.agent-workflow` can contain local paths and repository
   metadata. Keep it private. Inspect and redact any excerpts before sharing.
-- Preview cleanup first. Keep other operators from changing sandboxes during
-  removal. Docker removes by name after a separate identity check.
+- Successful trial and assignment verifiers are disposable. After saving
+  evidence the controller rechecks the stopped sandbox's workspace and
+  Docker ID before removing it. Keep other operators from changing
+  sandboxes during removal. Docker removes by name after a separate
+  identity check. Preview manual cleanup before applying it.
 
 ## Project checks
 

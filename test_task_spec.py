@@ -12,7 +12,7 @@ class Contract(unittest.TestCase):
     def setUp(self):
         self.source = b"version=1\nprivate=untouched\n"
         self.script = b'raise RuntimeError("must not run on host")'
-        self.approval = dict(repo="example/settings", base="a"*40, file="sample.ini",
+        self.approval = dict(repo="example/settings", issue=1, base="a"*40, file="sample.ini",
                              profile="version", title="Update version", summary="Version change",
                              context="Version field only", mode="replace", before="version=1\n",
                              after="version=2\n", source_bytes=len(self.source),
