@@ -386,7 +386,7 @@ def assign(repo, number, dry_run, revision=None, retry=False, resume=False, loca
     receipt = check_assignment(repo, number)
     import assignment
     host = sys.modules[__name__]
-    if resume or assignment.run(host, receipt, dry_run, revision, retry):
+    if resume or assignment.run(host, receipt, dry_run, revision, retry, local_only=local_only):
         if revision or local_only:
             return 0
         import publish
@@ -688,7 +688,7 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    assignment = sub.add_parser("assign", help="Verify, push and open a draft PR for an approved assignment",
+    assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)

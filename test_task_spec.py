@@ -93,6 +93,8 @@ class Draft(unittest.TestCase):
                             base="a"*40, branch="main", content_sha256="b"*64)
         stack.enter_context(patch.object(w, "check_assignment", return_value=self.receipt))
         stack.enter_context(patch.object(w, "sbx", side_effect=AssertionError))
+        self.stack = stack
+        self.run = assignment.run
         stack.enter_context(patch.object(assignment, "run", side_effect=AssertionError))
         self.files = {"sample.ini": b"old", "checks/test.py": b"raise Exception()"}
         self.read = stack.enter_context(patch.object(
@@ -139,3 +141,55 @@ class Draft(unittest.TestCase):
         with self.assertRaises(w.Halt):
             assignment.draft(w, self.receipt, "sample.ini", "../check.py")
         self.read.assert_not_called()
+
+    def interactive(self, answer="approve"):
+        self.argv[4:] = []
+        self.stack.enter_context(patch.object(assignment, "run", self.run))
+        self.stack.enter_context(patch("sys.stdin.isatty", return_value=True))
+        self.stack.enter_context(patch("builtins.print"))
+        answers = ["", *self.files, "", "replace", "old", "new", "version",
+                   "Update the value", "Change version", "Update", "Settings", answer]
+        return self.stack.enter_context(patch("builtins.input", side_effect=answers))
+
+    def test_guided_assignment_publishes_after_approval(self):
+        import json
+        self.interactive()
+        worker = self.complete["worker"]
+        with patch.object(w, "sbx", return_value="[]"), patch.object(
+                w, "inventory", return_value={worker: {"status": "stopped"}}), patch.object(
+                w, "check_scope"), patch.object(w, "openai_entry", return_value=True), patch.object(
+                w, "active"), patch.object(w, "preflight"), patch.object(w, "reuse_worker"), patch.object(
+                assignment, "generate", return_value=b"new") as generate, patch.object(
+                assignment, "verify", return_value="peer"), patch("publish.automatic", return_value=0) as publish:
+            self.assertEqual(w.main(), 0)
+            self.assertEqual(json.loads(self.target.read_text()), self.complete)
+            generate.assert_called_once()
+            publish.assert_called_once()
+
+    def test_cancel_before_execution(self):
+        self.interactive("no")
+        with self.assertRaisesRegex(w.Halt, "cancelled"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_eof_before_execution(self):
+        self.interactive(EOFError())
+        with self.assertRaisesRegex(w.Halt, "cancelled"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_issue_changes_during_review(self):
+        self.interactive()
+        w.check_assignment.side_effect = [self.receipt, dict(self.receipt, content_sha256="d"*64)]
+        with self.assertRaisesRegex(w.Halt, "matching public issue"):
+            w.main()
+        self.assertFalse(self.target.exists())
+
+    def test_noninteractive_or_dry_run_never_prompts(self):
+        prompt = self.interactive()
+        with patch("sys.stdin.isatty", return_value=False), self.assertRaises(w.Halt):
+            w.main()
+        self.argv.append("--dry-run")
+        self.assertEqual(w.main(), 0)
+        prompt.assert_not_called()
+        self.assertFalse(self.target.exists())

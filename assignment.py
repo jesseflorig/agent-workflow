@@ -7,7 +7,9 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
+import sys
 import tempfile
 
 import task_spec
@@ -183,15 +185,24 @@ def check_trial(w, home):
     state = json.loads((home / "state.json").read_text())
     if state["stage"] != "passed" or not state.get("scoped_key"):
         raise w.Halt("Expected a passed scoped trial")
+    history = home / "lifecycle.json"
+    if history.exists() and any(e["stage"] == "closing" for e in json.loads(history.read_text())):
+        raise w.Halt("Worker retired")
 
 
-def run(w, receipt, dry_run, revision=None, retry=False):
+def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     if not path.is_file():
         if dry_run and not revision and not retry:
             return False
-        raise w.Halt("Live assignment requires a reviewed host approval")
-    approval = json.loads(path.read_text())
+        if revision or retry or not sys.stdin.isatty():
+            raise w.Halt("Live assignment requires a reviewed host approval or interactive assignment")
+        try:
+            approval = guided(w, receipt, local_only)
+        except EOFError:
+            raise w.Halt("Assignment cancelled") from None
+    else:
+        approval = json.loads(path.read_text())
     home = matching(w, receipt, approval)
     if not isinstance(approval.get("brief"), str) or not approval["brief"].strip():
         raise w.Halt("Missing reviewed assignment brief")
@@ -203,9 +214,6 @@ def run(w, receipt, dry_run, revision=None, retry=False):
             if previous["stage"] == "deferred":
                 raise w.Halt("Review deferred. Use agent restore before continuing.")
         check_trial(w, home)
-        history = home / "lifecycle.json"
-        if history.exists() and any(e["stage"] == "closing" for e in json.loads(history.read_text())):
-            raise w.Halt("Worker retired")
         name = home.name
         worker = w.inventory(home, json.loads(w.sbx("ls", "--json")))[name]
         if not worker or worker["status"] != "stopped":
@@ -371,7 +379,7 @@ def review(w, repo, number):
     return 0
 
 
-def draft(w, receipt, file, check):
+def pinned(w, receipt, file, check):
     if receipt["visibility"] != "PUBLIC":
         raise w.Halt("Expected a public repository")
     data = {key: receipt[key] for key in FIELDS}
@@ -387,6 +395,11 @@ def draft(w, receipt, file, check):
         if key == "source":
             data["source_bytes"] = len(blob)
     data.update(worker="", profile="", mode="", brief="", title="", summary="", context="", check_args=[])
+    return data
+
+
+def draft(w, receipt, file, check):
+    data = pinned(w, receipt, file, check)
     key = secrets.token_hex(6)
     path = w.ROOT / f"assignment-draft-{key}.json"
     w.save(path, data)
@@ -402,6 +415,12 @@ def approve_draft(w, receipt, key):
     if path.is_symlink() or not path.is_file():
         raise w.Halt("Expected a local assignment draft")
     data = json.loads(path.read_text())
+    validate_draft(w, receipt, data)
+    store_approval(w, receipt, data)
+    print("Approved locally. No worker started.")
+
+
+def validate_draft(w, receipt, data):
     if not isinstance(data, dict) or not isinstance(data.get("worker"), str):
         raise w.Halt("Invalid assignment draft")
     home = matching(w, receipt, data)
@@ -410,6 +429,9 @@ def approve_draft(w, receipt, key):
     check_trial(w, home)
     task_spec.prepare(w, data, read_file)
     task_spec.fragment(w, source(w, data), data)
+
+
+def store_approval(w, receipt, data):
     directory = w.ROOT / "approvals"
     directory.mkdir(mode=0o700, exist_ok=True)
     target = directory / (receipt["content_sha256"] + ".json")
@@ -421,4 +443,49 @@ def approve_draft(w, receipt, key):
             os.link(tmp.name, target)
         except FileExistsError:
             raise w.Halt("Approval already exists. Review it before proceeding.") from None
-    print("Approved locally. No worker started.")
+
+
+def guided(w, receipt, local_only):
+    if receipt["visibility"] != "PUBLIC":
+        raise w.Halt("Expected a public repository")
+    workers = []
+    for path in sorted(w.ROOT.glob("trial-*/state.json")):
+        home = path.parent
+        if not re.fullmatch("trial-[0-9a-f]{12}", home.name):
+            continue
+        try:
+            check_trial(w, home)
+        except w.Halt:
+            continue
+        workers.append(home.name)
+    if not workers:
+        raise w.Halt("Complete a scoped trial first")
+    print("Preparing", receipt["repo"], receipt["issue"], "at", receipt["base"])
+    print("Passed scoped trials:", ", ".join(workers))
+    worker = input("Worker ID [" + workers[0] + "]: ").strip() or workers[0]
+    if worker not in workers:
+        raise w.Halt("Choose a listed worker")
+    data = pinned(w, receipt, input("Target file: ").strip(), input("Project check (.py): ").strip())
+    data["worker"] = worker
+    data["check_args"] = shlex.split(input("Check arguments (shell quoting, optional): "))
+    data["mode"] = input("Edit mode (append/replace): ").strip()
+    if data["mode"] == "replace":
+        data["before"] = input("Exact original line or fragment: ")
+        data["after"] = input("Replacement: ")
+    elif data["mode"] != "append":
+        raise w.Halt("Choose append or replace")
+    data["profile"] = input("Task slug: ").strip()
+    data["brief"] = input("Worker instructions: ").strip()
+    data["title"] = input("PR title: ").strip()
+    data["summary"] = input("PR summary: ").strip()
+    data["context"] = input("Reviewed project context: ").strip()
+    validate_draft(w, receipt, data)
+    print(json.dumps(data, indent=2))
+    print("Review the pinned source and verifier before approving. Model calls are billed.")
+    print("Stop after local verification." if local_only else
+          "Push the verified branch, wait for Vercel and open a draft PR.")
+    if input("Type approve to save approval and run: ") != "approve":
+        raise w.Halt("Assignment cancelled")
+    matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), data)
+    store_approval(w, receipt, data)
+    return data

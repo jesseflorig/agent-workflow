@@ -29,15 +29,15 @@ Use `./agent list` to see repository, role, status and sandbox ID grouped by tri
 
 Live assignments require a successful scoped trial, an authenticated GitHub CLI and a host approval in `~/.agent-workflow/approvals/<content_sha256>.json` matching the [assignment checks](assignment.py). Publication expects a trusted sibling checkout named after the repository, a GitHub noreply email configured in the controller and Vercel previews.
 
-Prepare a draft with the target file and project check already on the default branch. For example, if the project has a README check, run the following command.
+Start in an interactive terminal with the target file and project check already on the default branch.
 
 ```sh
-./agent assign OWNER/REPO ISSUE --prepare README.md checks/readme.py
+./agent assign OWNER/REPO ISSUE
 ```
 
-The controller pins the issue, base commit, source size and file hashes. Review the source and check at that commit. Edit the printed draft with a worker ID from `./agent list`, a profile slug, brief, title, summary, context and any check arguments. Set `mode` to `append` or `replace`. For replacement, add the unique original text as `before` and its replacement as `after`.
+For a new assignment, choose a worker, file, Python check and edit mode. Enter the task instructions and PR details. Review the displayed scope, source and check at the pinned commit. Type `approve` to save approval and start work in the same command. Any other answer cancels. Existing matching approvals run without a new prompt.
 
-Run `./agent assign OWNER/REPO ISSUE --approve-draft ID` with the printed ID to recheck the draft and save approval. Existing approvals are preserved. Neither step starts a worker or calls the model.
+For multiline replacements, additional assets or a separate review, use `--prepare FILE CHECK`, edit the printed JSON draft and run `--approve-draft ID` before assigning. These two options never start a worker.
 
 **By default, `assign` commits in a separate worktree, pushes a preview branch and opens a draft PR after Vercel succeeds.** Use this sequence to stop for local review. A dry run checks eligibility without granting approval.
 
