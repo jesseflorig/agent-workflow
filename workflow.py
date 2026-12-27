@@ -515,7 +515,10 @@ def peer_labels():
                 continue
             worker, peer = data.get("worker"), data.get("verifier")
             if isinstance(worker, str) and isinstance(peer, str):
-                labels[worker, peer] = f"Issue #{data['issue']} {suffix}"
+                repo = data.get("repo")
+                if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repo):
+                    repo = "unknown"
+                labels[worker, peer] = (repo, f"Issue #{data['issue']} {suffix}")
     return labels
 
 
@@ -533,27 +536,30 @@ def list_sandboxes(show_all=False):
                 hidden += 1
                 continue
             if key == home.name:
-                label = "Codex worker"
+                repo, label = "-", "Codex worker"
             elif key.startswith(home.name + "-v-"):
-                label = "Trial verifier"
+                repo, label = "-", "Trial verifier"
             else:
-                label = labels.get((home.name, key), "Isolation peer")
-            group.append((label, row["status"] if row else "absent", key))
+                repo, label = labels.get((home.name, key), ("-", "Isolation peer"))
+            group.append((repo, label, row["status"] if row else "absent", key))
         if group:
             if visible:
                 print()
             print("Trial", home.name)
+
             def display_order(entry):
-                label, _, key = entry
+                repo, label, _, key = entry
                 issue = re.match(r"Issue #(\d+)", label)
                 if issue:
-                    return (1, int(issue[1]), "revision" in label, key)
-                return (0 if key == home.name else 2, 0, False, key)
+                    return (1, repo.lower(), int(issue[1]), "revision" in label, key)
+                return (0 if key == home.name else 2, "", 0, False, key)
 
             group.sort(key=display_order)
-            width = max(len(label) for label, _, _ in group)
-            for label, status, key in [("ROLE", "STATUS", "SANDBOX ID"), *group]:
-                print(f"  {label:<{width}}  {status:<7}  {key}")
+            table = [("REPOSITORY", "ROLE", "STATUS", "SANDBOX ID"), *group]
+            repo_width = max(len(row[0]) for row in table)
+            role_width = max(len(row[1]) for row in table)
+            for repo, label, status, key in table:
+                print(f"  {repo:<{repo_width}}  {label:<{role_width}}  {status:<7}  {key}")
             visible += len(group)
     if not visible:
         print("No tracked sandboxes present.")
