@@ -30,6 +30,25 @@ Only approve a trusted local checkout for publication. Normal Git operations
 can run local hooks and filters. By default a successful assignment pushes a
 preview branch. Use `--local-only` when manual review is needed first.
 
+## Repository defaults
+
+A default in `~/.agent-workflow/profiles/owner/repo.json` (lowercase) grants
+standing approval for future explicit assignments on the named branch. Only
+configure a check that independently rejects unsafe or unrelated changes.
+Source contents can change across commits. Each run pins the current base,
+source and issue. The verifier hash must still match the reviewed profile.
+
+Review the public issue for sensitive information before invoking `assign`.
+The default sends the title and body as untrusted data to a tool-free model.
+Automated screening can miss sensitive content. The controller keeps issue
+text out of approval records. A passing check does not prove the edit solves
+the issue. Review the preview and patch before merging.
+
+Move the profile outside the profiles directory to disable it for new work.
+This does not cancel running jobs or revoke separate manual approvals.
+Review any pending publication separately. To change the default, move the
+old profile aside and run `--configure-default` again.
+
 ## Reporting a problem
 
 Use GitHub's private vulnerability reporting option in the Security tab when

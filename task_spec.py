@@ -32,7 +32,8 @@ def historical(path, data):
 
 def verifier_path(w, approval, file):
     script = approval.get("check", "")
-    if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py", script) or script.lower() == file.lower():
+    if (not isinstance(script, str) or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py", script)
+            or script.lower() == file.lower()):
         raise w.Halt("Invalid project verifier path")
     return script
 

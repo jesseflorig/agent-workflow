@@ -97,12 +97,17 @@ def generate(w, data, text):
     with w.active(name):
         w.preflight(name, home / "worker")
         w.reuse_worker(name)
-        result = subprocess.run(["sbx", "--no-input", "exec", "--no-progress", "-i", "-w", "/tmp",
+        return validate(w, request(w, name, payload).strip())
+
+
+def request(w, name, payload):
+    """Use stdin for untrusted data. Caller owns the active sandbox lifecycle."""
+    result = subprocess.run(["sbx", "--no-input", "exec", "--no-progress", "-i", "-w", "/tmp",
                                  name, "python3", "-I", "-c", REQUEST],
                                 input=json.dumps(payload), text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=110)
     if result.returncode:
         if result.returncode == 11 and re.fullmatch(r"(?:[a-z_]{1,32}\n){0,2}[45][0-9]{2}\n?", result.stdout):
             raise w.Halt("Sandbox API rejected draft request " + " ".join(result.stdout.split()))
-        raise w.Halt("Sandbox draft failed (exit %d). No reply posted." % result.returncode)
-    return validate(w, result.stdout.strip())
+        raise w.Halt("Sandbox model request failed (exit %d)." % result.returncode)
+    return result.stdout

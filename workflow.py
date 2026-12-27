@@ -345,7 +345,7 @@ def trial(path, state):
         raise
 
 
-def check_assignment(repo, number):
+def check_assignment(repo, number, *, public_text=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo or number < 1:
         raise RuntimeError("Expected owner/repo and positive issue number")
     owner, name = repo.split("/")
@@ -377,6 +377,8 @@ def check_assignment(repo, number):
         raise Halt("Issue assigned or linked to a closing PR")
     # Keep private issue text out of logs and receipts. Recheck before assignment.
     digest = hashlib.sha256(json.dumps([issue["title"], issue["body"]]).encode()).hexdigest()
+    if public_text is not None and data["visibility"] == "PUBLIC":
+        public_text.update(title=issue["title"], body=issue["body"])
     return dict(time=now(), repo=data["nameWithOwner"], visibility=data["visibility"],
                    issue=number, updated=issue["updatedAt"], content_sha256=digest,
                    branch=branch["name"], base=branch["target"]["oid"], stage="preview")
@@ -693,6 +695,8 @@ def main():
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
     mode = assignment.add_mutually_exclusive_group()
+    mode.add_argument("--configure-default", action="store_true",
+                      help="Review and save a repository default without starting work")
     mode.add_argument("--prepare", nargs=2, metavar=("FILE", "CHECK"),
                       help="Pin a public source and verifier in an unapproved local draft")
     mode.add_argument("--approve-draft", metavar="ID",
@@ -735,12 +739,19 @@ def main():
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
     if args.action == "assign":
-        if args.prepare or args.approve_draft is not None:
+        if args.configure_default or args.prepare or args.approve_draft is not None:
             if args.dry_run or args.local_only:
                 raise Halt("Preparation and approval cannot use --dry-run or --local-only")
             import assignment as tasks
             host = sys.modules[__name__]
             receipt = check_assignment(args.repo, args.number)
+            if args.configure_default:
+                if not sys.stdin.isatty():
+                    raise Halt("Configure defaults in an interactive terminal")
+                try:
+                    return tasks.guided(host, receipt, False, configure=True)
+                except EOFError:
+                    raise Halt("Configuration cancelled") from None
             if args.prepare:
                 return tasks.draft(host, receipt, *args.prepare)
             return tasks.approve_draft(host, receipt, args.approve_draft)

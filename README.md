@@ -27,15 +27,23 @@ Use `./agent list` to see repository, role, status and sandbox ID grouped by tri
 
 ## Work on a GitHub issue
 
-Live assignments require a successful scoped trial, an authenticated GitHub CLI and a host approval in `~/.agent-workflow/approvals/<content_sha256>.json` matching the [assignment checks](assignment.py). Publication expects a trusted sibling checkout named after the repository, a GitHub noreply email configured in the controller and Vercel previews.
+Live assignments require a successful scoped trial and an authenticated GitHub CLI. Publication expects a trusted sibling checkout named after the repository, a GitHub noreply email configured in the controller and Vercel previews.
 
-Start in an interactive terminal with the target file and project check already on the default branch.
+**Set up a repository once.** Choose an eligible public issue to look up the default branch. Run the following command in a terminal, review the target file and verifier at the displayed commit, then type `approve` to save the default. Setup leaves the issue untouched.
+
+```sh
+./agent assign OWNER/REPO ISSUE --configure-default
+```
+
+**For each issue in scope**, run one command and review the resulting draft PR.
 
 ```sh
 ./agent assign OWNER/REPO ISSUE
 ```
 
-For a new assignment, choose a worker, file, Python check and edit mode. Enter the task instructions and PR details. Review the displayed scope, source and check at the pinned commit. Type `approve` to save approval and start work in the same command. Any other answer cancels. Existing matching approvals run without a new prompt.
+The default authorizes one worker, file, edit mode and pinned Python check across commits on that branch. The controller sends the public issue title, body and scoped source to a paid sandboxed model with tools disabled. It enforces a bounded append or the configured exact replacement and runs the project check before publication. A changed verifier stops the run.
+
+An existing manual approval takes precedence. Without an approval or default, an interactive terminal prompts for a one-off assignment. See the [security policy](SECURITY.md) for scope and revocation.
 
 For multiline replacements, additional assets or a separate review, use `--prepare FILE CHECK`, edit the printed JSON draft and run `--approve-draft ID` before assigning. These two options never start a worker.
 

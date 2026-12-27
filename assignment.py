@@ -192,17 +192,27 @@ def check_trial(w, home):
 
 def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
-    if not path.is_file():
-        if dry_run and not revision and not retry:
-            return False
-        if revision or retry or not sys.stdin.isatty():
-            raise w.Halt("Live assignment requires a reviewed host approval or interactive assignment")
-        try:
-            approval = guided(w, receipt, local_only)
-        except EOFError:
-            raise w.Halt("Assignment cancelled") from None
-    else:
+    import default_profile
+    save_default = False
+    if path.is_file():
         approval = json.loads(path.read_text())
+        if "default_profile" in approval and default_profile.resolve(w, receipt) != approval:
+            raise w.Halt("Default profile changed or removed. Review the saved assignment.")
+    elif revision or retry:
+        raise w.Halt("Live assignment requires a reviewed host approval")
+    else:
+        approval = default_profile.resolve(w, receipt)
+        if approval is not None:
+            save_default = True
+        elif dry_run:
+            return False
+        elif not sys.stdin.isatty():
+            raise w.Halt("Live assignment requires a reviewed host approval or interactive assignment")
+        else:
+            try:
+                approval = guided(w, receipt, local_only)
+            except EOFError:
+                raise w.Halt("Assignment cancelled") from None
     home = matching(w, receipt, approval)
     if not isinstance(approval.get("brief"), str) or not approval["brief"].strip():
         raise w.Halt("Missing reviewed assignment brief")
@@ -238,6 +248,11 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
             receipt["prior_attempts"] = retry_history(w, dest, receipt, approval)
         elif dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
+        if "default_profile" in approval:
+            issue_text = default_profile.issue_input(w, approval)
+            print("Repository default", approval["profile"], file, approval["check"])
+            if save_default and not dry_run:
+                store_approval(w, receipt, approval)
         if dry_run:
             print("Approved", file, "and stopped worker checked")
             return False
@@ -261,8 +276,11 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
                 w.reuse_worker(name)
                 recheck()
                 record("working")
-                edited = generate(w, name, baseline if revision else snippet, brief,
-                                  revise=bool(revision), file=file, mode=approval["mode"])
+                content = baseline if revision else snippet
+                if "default_profile" in approval:
+                    edited = default_profile.generate(w, approval, issue_text, content, brief, revision)
+                else:
+                    edited = generate(w, name, content, brief, revise=bool(revision), file=file, mode=approval["mode"])
             candidate = task_spec.assemble(w, original, approval, snippet, edited)
             if candidate == baseline:
                 raise w.Halt("Worker returned an unchanged file")
@@ -445,7 +463,7 @@ def store_approval(w, receipt, data):
             raise w.Halt("Approval already exists. Review it before proceeding.") from None
 
 
-def guided(w, receipt, local_only):
+def guided(w, receipt, local_only, *, configure=False):
     if receipt["visibility"] != "PUBLIC":
         raise w.Halt("Expected a public repository")
     workers = []
@@ -476,10 +494,16 @@ def guided(w, receipt, local_only):
         raise w.Halt("Choose append or replace")
     data["profile"] = input("Task slug: ").strip()
     data["brief"] = input("Worker instructions: ").strip()
-    data["title"] = input("PR title: ").strip()
-    data["summary"] = input("PR summary: ").strip()
+    if configure:
+        data.update(title="Repository default", summary="Scoped issue change")
+    else:
+        data["title"] = input("PR title: ").strip()
+        data["summary"] = input("PR summary: ").strip()
     data["context"] = input("Reviewed project context: ").strip()
     validate_draft(w, receipt, data)
+    if configure:
+        import default_profile
+        return default_profile.configure(w, receipt, data)
     print(json.dumps(data, indent=2))
     print("Review the pinned source and verifier before approving. Model calls are billed.")
     print("Stop after local verification." if local_only else
