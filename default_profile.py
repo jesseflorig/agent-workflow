@@ -19,14 +19,42 @@ def trust_path(w, repo):
     return w.ROOT / "trusted" / (repo.lower() + ".json")
 
 
-def trusted_worker(w, receipt, *, repository_only=False):
-    path = trust_path(w, receipt["repo"])
-    if path.is_symlink():
+def trust_record(w, repo):
+    w.validate_repo(repo)
+    path = trust_path(w, repo)
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
         raise w.Halt("Expected a local trust record")
     if not path.exists():
         return None
     data = json.loads(path.read_text())
-    if (not isinstance(data, dict) or not identities.worker(data.get("worker"))
+    if (not isinstance(data, dict) or not isinstance(data.get("repo"), str)
+            or data["repo"].lower() != repo.lower()):
+        raise w.Halt("Repository identity differs from the trust record")
+    return data
+
+
+def require_enabled(w, repo):
+    record = trust_record(w, repo)
+    if record and record.get("removed"):
+        raise w.Halt("Repository trust removed. Run ./agent add " + repo + " to restore it.")
+
+
+def remove(w, repo):
+    record = trust_record(w, repo)
+    if not record or record.get("removed"):
+        print("Repository is not trusted:", repo)
+        return 0
+    # An explicit revocation must not fall back to historical approvals or guided setup.
+    w.save(trust_path(w, repo), dict(repo=record["repo"], removed=True))
+    print("Removed local trust for", record["repo"])
+    return 0
+
+
+def trusted_worker(w, receipt, *, repository_only=False):
+    data = trust_record(w, receipt["repo"])
+    if not data or data.get("removed"):
+        return None
+    if (not identities.worker(data.get("worker"))
             or receipt["visibility"] != "PUBLIC" or not receipt.get("repo_id")
             or any(data.get(k) != receipt[k] for k in ("repo", "repo_id", "branch"))):
         raise w.Halt("Repository identity or branch differs from the trust record")

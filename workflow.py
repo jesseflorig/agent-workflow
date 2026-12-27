@@ -359,9 +359,15 @@ def resolve_repo(repo):
     return f"{login}/{repo}"
 
 
-def repository_data(repo, number=None):
+def validate_repo(repo):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo:
         raise RuntimeError("Expected owner/repo")
+    if repo.endswith("/."):
+        raise RuntimeError("Expected owner/repo")
+
+
+def repository_data(repo, number=None):
+    validate_repo(repo)
     owner, name = repo.split("/")
     variables = "$owner:String!, $name:String!"
     fields = ""
@@ -406,6 +412,8 @@ def check_repository(repo):
 def check_assignment(repo, number, *, public_text=None):
     if number < 1:
         raise RuntimeError("Expected a positive issue number")
+    import default_profile
+    default_profile.require_enabled(sys.modules[__name__], repo)
     receipt, issue = repository_data(repo, number)
     if not issue or issue["number"] != number or issue["state"] != "OPEN":
         raise Halt("Expected an open issue")
@@ -763,6 +771,8 @@ def main():
     add = sub.add_parser("add", help="Trust a public repository and select its worker")
     add.add_argument("--policy", action="store_true", help=argparse.SUPPRESS)
     add.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
+    remove = sub.add_parser("remove", help="Revoke local trust without deleting the checkout or GitHub repository")
+    remove.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
     assignment.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
@@ -803,8 +813,11 @@ def main():
     args = parser.parse_args()
     if args.action == "assign" and args.number is None and not args.configure_default:
         assignment.error("an issue number is required for assignment")
-    if args.action in ("assign", "add"):
+    if args.action in ("assign", "add", "remove"):
         args.repo = resolve_repo(args.repo)
+    if args.action == "remove":
+        import default_profile
+        return default_profile.remove(sys.modules[__name__], args.repo)
     if args.action == "auth":
         return host_auth(args.operation)
     ROOT.mkdir(mode=0o700, exist_ok=True)

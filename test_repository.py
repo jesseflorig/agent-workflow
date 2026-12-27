@@ -170,3 +170,45 @@ printf '\\000\\001' > 'assets/new file'
             with self.assertRaisesRegex(w.Halt, "trust changed"):
                 w.assign("example/site", 3, False, resume=True)
             self.assertEqual(len(pushes), 1)
+
+    def test_remove_and_readd_without_deleting_work(self):
+        import sys
+        import feedback
+        self.assertEqual(w.assign("example/site", 3, False, local_only=True), 0)
+        record = self.dest / "result.json"
+        before = record.read_bytes()
+        with patch.object(w, "require", side_effect=AssertionError), patch.object(
+                sys, "argv", ["agent", "remove", "Example/Site"]):
+            self.assertEqual(w.main(), 0)
+            self.assertEqual(w.main(), 0)
+        self.assertIsNone(default_profile.trusted_worker(w, self.receipt))
+        for options in ({}, {"resume": True}, {"retry": True}):
+            with self.assertRaisesRegex(w.Halt, "trust removed"):
+                w.assign("example/site", 3, False, **options)
+        with self.assertRaisesRegex(w.Halt, "trust removed"):
+            feedback.handle(w, record, self.receipt, {}, None, "anchor")
+        self.assertEqual(record.read_bytes(), before)
+        self.assertTrue((self.root / self.worker / "state.json").exists())
+        self.assertTrue((self.site / "private").exists())
+        with patch("builtins.input", return_value="y"):
+            default_profile.trust(w, self.receipt)
+        self.assertEqual(default_profile.repository_worker(w, self.receipt), self.worker)
+
+    def test_remove_shorthand_only_resolves_owner(self):
+        import sys
+        with patch.object(w, "require", return_value="example") as gh, patch.object(
+                sys, "argv", ["agent", "remove", "site"]):
+            self.assertEqual(w.main(), 0)
+            gh.assert_called_once()
+            self.assertIn("user", gh.call_args.args)
+        self.assertIsNone(default_profile.repository_worker(w, self.receipt))
+
+    def test_remove_refuses_invalid_paths_and_symlinks(self):
+        with self.assertRaises(RuntimeError):
+            default_profile.remove(w, "../example/site")
+        path = default_profile.trust_path(w, "example/site")
+        saved = path.rename(self.root / "original.json")
+        path.symlink_to(saved)
+        with self.assertRaises(w.Halt):
+            default_profile.remove(w, "example/site")
+        self.assertTrue(path.is_symlink())

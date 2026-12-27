@@ -228,7 +228,9 @@ def prepare(w, args, data, content):
 
 
 def run(w, args, expected_review=None):
+    import default_profile
     repo, number, branch, head = args.repo, args.number, args.branch, args.head
+    default_profile.require_enabled(w, repo)
     assignment.validate_preview(w, number, branch, head)
     path, data = assignment.latest_review(w, repo, number)
     if expected_review and expected_review != (path, data):
@@ -252,7 +254,6 @@ def run(w, args, expected_review=None):
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
         if repository.wide(data):
-            import default_profile
             if default_profile.repository_worker(w, current) != worker:
                 raise w.Halt("Repository trust changed before publication")
 
@@ -292,6 +293,7 @@ def run(w, args, expected_review=None):
             print("Would reuse " + existing["url"] if existing else "Would create draft after preview success")
             return 0
         if tip != head:
+            default_profile.require_enabled(w, repo)
             if repository.wide(data):
                 current = w.check_assignment(repo, number)
                 assignment.matching(w, current, data)
@@ -326,6 +328,7 @@ def run(w, args, expected_review=None):
         assignment.matching(w, w.check_assignment(repo, number), data)
         if remote() != head:
             raise w.Halt("Remote head changed before draft creation")
+        default_profile.require_enabled(w, repo)
         record["pr"] = ensure_draft(w, data, branch, head, record["preview"]["url"], expected)
         w.save(receipt, record)
         print("Draft PR", record["pr"]["url"])

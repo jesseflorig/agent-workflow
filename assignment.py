@@ -207,6 +207,7 @@ def check_trial(w, home):
 def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     import default_profile
+    default_profile.require_enabled(w, receipt["repo"])
     save_default = False
     if path.is_file():
         approval = json.loads(path.read_text())

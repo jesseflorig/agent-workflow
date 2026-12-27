@@ -41,9 +41,12 @@ Normal Git operations can run local hooks and filters. Use a trusted checkout.
 Branch pushes can trigger CI and preview builds with access to secrets before
 you review the PR. Use `--local-only` when you need to inspect changes first.
 
-Move the trust record and any legacy profile outside their directories to
-disable automatic assignments. This does not cancel running jobs, revoke
-separate manual approvals or remove published branches.
+`./agent remove OWNER/REPO` replaces the local trust record with a revocation
+marker. This blocks new assignments, saved approvals, publication and agent
+replies until you run `./agent add OWNER/REPO` again. Read-only review and
+sync remain available. Removal does not interrupt a running process, revoke
+the worker key or undo remote changes. Use the full name to remove trust
+offline.
 
 ## Reporting a problem
 
