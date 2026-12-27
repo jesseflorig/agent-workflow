@@ -50,7 +50,7 @@ class DefaultProfile(unittest.TestCase):
                     defaultBranchRef=dict(name="main", target=dict(oid="a"*40)))
         api = enter(patch.object(w, "require", return_value=json.dumps(dict(data=dict(repository=repo)))))
         enter(patch.object(sys, "argv", self.argv))
-        answers = ["", *self.files, "", "append", "settings", "Only settings", "Config", "approve"]
+        answers = [*self.files, "", "append", "settings", "Only settings", "Config", "approve"]
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers):
             w.main()
         self.model.assert_not_called()

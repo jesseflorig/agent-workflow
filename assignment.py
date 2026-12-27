@@ -483,10 +483,14 @@ def guided(w, receipt, local_only, *, configure=False):
     if not workers:
         raise w.Halt("Complete a scoped trial first")
     print("Preparing", receipt["repo"], "at", receipt["base"])
-    print("Passed scoped trials:", ", ".join(workers))
-    worker = input("Worker ID [" + workers[0] + "]: ").strip() or workers[0]
-    if worker not in workers:
-        raise w.Halt("Choose a listed worker")
+    worker = workers[0]
+    if len(workers) == 1:
+        print("Selected worker:", worker)
+    else:
+        print("Passed scoped trials:", ", ".join(workers))
+        worker = input(f"Worker ID [{worker}]: ").strip() or worker
+        if worker not in workers:
+            raise w.Halt("Choose a listed worker")
     data = pinned(w, receipt, input("Target file: ").strip(), input("Project check (.py): ").strip())
     data["worker"] = worker
     data["check_args"] = shlex.split(input("Check arguments (shell quoting, optional): "))

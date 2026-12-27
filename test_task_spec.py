@@ -147,7 +147,7 @@ class Draft(unittest.TestCase):
         self.stack.enter_context(patch.object(assignment, "run", self.run))
         self.stack.enter_context(patch("sys.stdin.isatty", return_value=True))
         self.stack.enter_context(patch("builtins.print"))
-        answers = ["", *self.files, "", "replace", "old", "new", "version",
+        answers = [*self.files, "", "replace", "old", "new", "version",
                    "Update the value", "Change version", "Update", "Settings", answer]
         return self.stack.enter_context(patch("builtins.input", side_effect=answers))
 
@@ -193,3 +193,16 @@ class Draft(unittest.TestCase):
         self.assertEqual(w.main(), 0)
         prompt.assert_not_called()
         self.assertFalse(self.target.exists())
+
+    def test_multiple_workers_prompt_and_validate_selection(self):
+        other = self.root / ("trial-" + "d"*12)
+        other.mkdir()
+        w.save(other / "state.json", dict(stage="passed", scoped_key=True))
+        with patch("builtins.input", return_value="unknown") as prompt:
+            with self.assertRaisesRegex(w.Halt, "Choose a listed worker"):
+                assignment.guided(w, self.receipt, False)
+            self.assertIn("Worker ID", prompt.call_args.args[0])
+        with patch("builtins.input", side_effect=[other.name, *self.files, "", "append",
+                                                  "settings", "Update", "Title", "Summary", "Context", "approve"]):
+            data = assignment.guided(w, self.receipt, False)
+        self.assertEqual(data["worker"], other.name)
