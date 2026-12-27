@@ -601,6 +601,27 @@ class Trials(unittest.TestCase):
         self.assertEqual(str(caught.exception),
                          'Codex exceeded 600s (reconnecting). Inspect the worker before retrying.')
 
+    def test_generation_closes_terminal_and_keeps_prompt_literal(self):
+        import assignment
+        brief = 'literal "$HOME" $(echo unexpected)'
+        with patch.object(w, 'sbx', return_value='YQ=='), patch.object(
+                w, 'command', return_value=(0, '')) as run:
+            assignment.generate(w, 'worker', b'a', brief)
+        args = run.call_args.args
+        guest = args[args.index('worker') + 1:]
+        self.assertEqual(guest[4:6], ('codex', 'exec'))
+        # Keep the parent pipe open. The guest must still see immediate EOF.
+        with subprocess.Popen([*guest[:4], 'sh', '-c',
+                               'if read -r line; then exit 1; fi; printf %s "$1"',
+                               'probe', guest[-1]], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=3), 0)
+                self.assertTrue(proc.stdout.read().endswith(brief))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_only_generation_uses_extended_timeout(self):
         import assignment
         with patch.object(w, 'sbx'), patch.object(w, 'command', side_effect=subprocess.TimeoutExpired('codex', 600)) as run:

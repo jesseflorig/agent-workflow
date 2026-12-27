@@ -73,7 +73,10 @@ def generate(w, name, content, brief, *, revise=False, file="style.css"):
     limit = 600
     try:
         result = w.command(
-            "caffeinate", "-i", "sbx", "--no-input", *args, "codex", "exec",
+            # sbx can forward an open terminal even with --no-input. Codex
+            # waits for EOF before using its positional prompt.
+            "caffeinate", "-i", "sbx", "--no-input", *args,
+            "sh", "-c", 'exec "$@" </dev/null', "generate", "codex", "exec",
             "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
             f"Edit only {file} in this directory. " + scope + "No network or installs. " + brief,
             timeout=limit)
