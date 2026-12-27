@@ -27,6 +27,8 @@ Read the [security policy](SECURITY.md) first. You’ll need Docker Sandboxes ru
 
 Enter a dedicated OpenAI project key at the hidden prompt. **API usage is billed.** Docker retains the key for that worker after it stops.
 
+Use `./agent list` to see the repository, role, status and stable sandbox ID for each trial. Shared workers and synthetic checks show `-` in the repository column. Add `--all` to include absent sandboxes.
+
 When Codex finishes, enter `/exit` to start verification. Use `./agent status` to find the trial ID and `./agent review TRIAL_ID` to inspect the result.
 
 [MIT license](LICENSE)

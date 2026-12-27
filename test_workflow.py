@@ -415,6 +415,80 @@ class Trials(unittest.TestCase):
         self.daemon = mock.start()
         return name
 
+    def test_list_hides_absent_without_hiding_stopped_or_running(self):
+        name = self.lifecycle_fixture()
+        verifier = next(k for k in self.live if k.startswith(name + '-v-'))
+        del self.live[verifier]
+        self.live[name]['status'] = 'running'
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cli('list')
+        self.assertIn('Codex worker', out.getvalue())
+        self.assertIn('running', out.getvalue())
+        self.assertNotIn(verifier, out.getvalue())
+        self.assertNotIn('other', out.getvalue())
+        self.assertIn('--all', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cli('list', '--all')
+        self.assertIn('Trial verifier', out.getvalue())
+        self.assertIn('absent', out.getvalue())
+        self.assertIn(verifier, out.getvalue())
+        self.assertEqual([c.args for c in self.daemon.call_args_list], [('ls', '--json')]*2)
+
+    def test_list_labels_verified_assignments_and_revisions(self):
+        name = self.lifecycle_fixture()
+        dest = self.root / 'assignment-example'
+        dest.mkdir()
+        for number, role in enumerate(('verifier', 'revision verifier')):
+            peer = 'peer-' + str(number)*12
+            folder = self.home / peer
+            folder.mkdir()
+            w.save(folder/'result.json', dict(worker=name, peer=peer))
+            self.live[peer] = dict(name=peer, agent='codex', status='stopped',
+                                   workspaces=[str(folder/'worker')])
+            if number:
+                dest = dest/'revision-example'
+                dest.mkdir()
+            w.save(dest/'result.json', dict(worker=name, verifier=peer, issue=17, brief='private'))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cli('list')
+        self.assertRegex(out.getvalue(), r'unknown +Issue #17 verifier')
+        self.assertIn('Issue #17 revision verifier', out.getvalue())
+        self.assertIn('stopped', out.getvalue())
+        self.assertNotIn('private', out.getvalue())
+        self.live[peer]['workspaces'] = ['/unexpected']
+        with self.assertRaisesRegex(w.Halt, 'identity'):
+            self.cli('list')
+
+    def test_list_distinguishes_same_issue_across_repositories(self):
+        name = self.lifecycle_fixture()
+        for i, repo in enumerate(('beta/site', 'alpha/site', 'bad/repo\nprivate')):
+            peer = 'peer-' + str(i)*12
+            folder = self.home / peer
+            folder.mkdir()
+            w.save(folder/'result.json', dict(worker=name, peer=peer))
+            self.live[peer] = dict(name=peer, agent='codex', status='stopped',
+                                   workspaces=[str(folder/'worker')])
+            dest = self.root / f'assignment-{i}'
+            dest.mkdir()
+            w.save(dest/'result.json', dict(worker=name, verifier=peer, issue=17, repo=repo))
+        for args in ((), ('--all',)):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.cli('list', *args)
+            rows = [line.split() for line in out.getvalue().splitlines() if '#17' in line]
+            self.assertEqual([(r[0], r[-1]) for r in rows],
+                             [('alpha/site', 'peer-' + '1'*12), ('beta/site', 'peer-' + '0'*12),
+                              ('unknown', 'peer-' + '2'*12)])
+            self.assertNotIn('private', out.getvalue())
+            self.assertRegex(out.getvalue(), r'- +Codex worker')
+
+    def test_list_empty_inventory(self):
+        self.lifecycle_fixture()
+        self.live.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.cli('list')
+        self.assertIn('No tracked sandboxes present', out.getvalue())
+        self.assertIn('--all', out.getvalue())
+
     def test_close_preview_and_retention(self):
         name = self.lifecycle_fixture()
         before = self.state()

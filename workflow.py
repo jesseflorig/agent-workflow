@@ -509,6 +509,73 @@ def inventory(home, rows):
     return {key: found.get(key) for key in expected}
 
 
+def peer_labels():
+    """Use local receipts for display only. Inventory still validates ownership."""
+    labels = {}
+    for pattern, suffix in (("assignment-*/result.json", "verifier"),
+                            ("assignment-*/revision-*/result.json", "revision verifier")):
+        for path in ROOT.glob(pattern):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or type(data.get("issue")) is not int:
+                continue
+            worker, peer = data.get("worker"), data.get("verifier")
+            if isinstance(worker, str) and isinstance(peer, str):
+                repo = data.get("repo")
+                if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repo):
+                    repo = "unknown"
+                labels[worker, peer] = (repo, f"Issue #{data['issue']} {suffix}")
+    return labels
+
+
+def list_sandboxes(show_all=False):
+    rows = json.loads(sbx("ls", "--json"))
+    labels = peer_labels()
+    hidden = visible = 0
+    for path in sorted(ROOT.glob("trial-*/state.json")):
+        home = path.parent
+        if not re.fullmatch("trial-[a-f0-9]{12}", home.name):
+            continue
+        group = []
+        for key, row in inventory(home, rows).items():
+            if not row and not show_all:
+                hidden += 1
+                continue
+            if key == home.name:
+                repo, label = "-", "Codex worker"
+            elif key.startswith(home.name + "-v-"):
+                repo, label = "-", "Trial verifier"
+            else:
+                repo, label = labels.get((home.name, key), ("-", "Isolation peer"))
+            group.append((repo, label, row["status"] if row else "absent", key))
+        if group:
+            if visible:
+                print()
+            print("Trial", home.name)
+
+            def display_order(entry):
+                repo, label, _, key = entry
+                issue = re.match(r"Issue #(\d+)", label)
+                if issue:
+                    return (1, repo.lower(), int(issue[1]), "revision" in label, key)
+                return (0 if key == home.name else 2, "", 0, False, key)
+
+            group.sort(key=display_order)
+            table = [("REPOSITORY", "ROLE", "STATUS", "SANDBOX ID"), *group]
+            repo_width = max(len(row[0]) for row in table)
+            role_width = max(len(row[1]) for row in table)
+            for repo, label, status, key in table:
+                print(f"  {repo:<{repo_width}}  {label:<{role_width}}  {status:<7}  {key}")
+            visible += len(group)
+    if not visible:
+        print("No tracked sandboxes present.")
+    if hidden:
+        print(f"Hidden absent sandboxes: {hidden}. Use ./agent list --all to include them.")
+    return 0
+
+
 def lifecycle(home, action, apply=False):
     def current():
         return inventory(home, json.loads(sbx("ls", "--json")))
@@ -589,7 +656,8 @@ def main():
     sub.add_parser("recover", help="Interrupt once after editing, then resume the saved edit").add_argument("id")
     sub.add_parser("parallel", help="Test two isolated concurrent sandbox jobs").add_argument("id")
     sub.add_parser("reuse", help="Test existing worker authentication with a second task").add_argument("id")
-    sub.add_parser("list", help="Show trial sandboxes without starting them")
+    listing = sub.add_parser("list", help="Show trial sandboxes without starting them")
+    listing.add_argument("--all", action="store_true", help="Include absent sandboxes")
     sub.add_parser("stop", help="Stop a trial's sandboxes").add_argument("id")
     prune = sub.add_parser("prune", help="Preview verifier and peer removal, keeping the worker")
     prune.add_argument("id")
@@ -683,13 +751,7 @@ def main():
     if args.action == "ci":
         return ci(args.repo, args.number)
     if args.action == "list":
-        rows = json.loads(sbx("ls", "--json"))
-        for path in sorted(ROOT.glob("trial-*/state.json")):
-            home = path.parent
-            if re.fullmatch("trial-[a-f0-9]{12}", home.name):
-                for key, row in inventory(home, rows).items():
-                    print(home.name, key, row["status"] if row else "absent")
-        return 0
+        return list_sandboxes(args.all)
     if args.action == "status":
         for path in sorted(p for key in ("state", "reuse", "recover")
                            for p in ROOT.glob(f"trial-*/{key}.json")):
