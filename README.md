@@ -44,6 +44,8 @@ Run `./agent remove OWNER/REPO` to revoke local trust immediately. The checkout,
 
 Each explicit assignment can add, modify, rename or delete files across the repository. Codex receives the issue and a snapshot of the pinned commit without local edits or Git history. A fresh sandbox applies the patch and checks whitespace. Before pushing, the host compares the entire staged and committed Git tree with the verified result.
 
+New repository-wide drafts follow [Matt Pocock’s PR guidance](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md). The editing run supplies a descriptive title, summary, before-and-after observations and a review step. The **Merge Danger** footer explains reversibility and who could be affected. Worker-reported tests appear separately from controller checks. If the worker output is unusable, the controller falls back to the issue title and changed files and marks unknown risks.
+
 Review the full diff and CI results. Verification checks patch integrity and does not guarantee that project tests passed. Branch pushes may run CI and previews before review. See the [security policy](SECURITY.md) for details.
 
 **By default, `assign` commits in a separate worktree, pushes a preview branch and opens a draft PR after Vercel succeeds.** Use this sequence to stop for local review. A dry run checks eligibility without granting approval.

@@ -316,7 +316,7 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
                 recheck()
                 record("working")
                 if wide:
-                    candidate = repository.generate(w, name, bundle, issue_text)
+                    candidate, receipt["pr_details"] = repository.generate(w, name, bundle, issue_text)
                 else:
                     content = baseline if revision else snippet
                     if "default_profile" in approval:
@@ -328,7 +328,7 @@ def run(w, receipt, dry_run, revision=None, retry=False, *, local_only=False):
                         raise w.Halt("Worker returned an unchanged file")
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
             if wide:
-                peer, receipt["tree"] = repository.verify(w, home, bundle, candidate, approval)
+                peer, receipt["tree"] = repository.verify(w, home, bundle, candidate, approval, receipt["pr_details"])
             else:
                 sequence = len(list(dest.parent.glob("revision-*/result.json"))) if revision else 0
                 peer = verify(w, home, candidate, approval, check, sequence)

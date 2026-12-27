@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import assignment
 import task_spec
 import repository
+import pr_description
 
 
 def evidence(w, path, data):
@@ -30,6 +31,9 @@ def evidence(w, path, data):
                 or not re.fullmatch("[0-9a-f]{40}", data.get("tree", ""))
                 or proof.get("tree") != data["tree"]):
             raise w.Halt("Unverified repository tree")
+        if "pr_details" in data or "description" in proof:
+            if proof.get("description") != task_spec.fingerprint(data.get("pr_details")):
+                raise w.Halt("PR description differs from the verified assignment")
         content = path.with_name("candidate.patch").read_bytes()
     else:
         content = path.with_name(assignment.filename(data)).read_bytes()
@@ -138,10 +142,7 @@ def draft_text(data, head, url):
     if data.get("report_passed"):
         details += "\n\n" + data["report"]["summary"]
     if repository.wide(data):
-        return title, (f"Refs #{data['issue']}\n\nA fresh sandbox applied the patch to the pinned base. "
-                       "The commit matches the resulting Git tree and passed `git diff --check`. "
-                       "Review the full diff and CI results before merging."
-                       + (f"\n\n[Vercel preview for `{head[:12]}`]({url})" if url else ""))
+        return pr_description.render(data, head, url)
     body = (f"Refs #{data['issue']}\n\n{details}\n\n"
             f"Only `{assignment.filename(data)}` changed. The committed file matches the independent "
             f"verifier digest and passed `git diff --check`.\n\n[Vercel preview for `{head[:12]}`]({url})")

@@ -72,7 +72,8 @@ class Repository(unittest.TestCase):
         if script == repository.EDIT:
             self.assertEqual(worker, self.worker)
             self.assertIn(self.issue["body"].encode(), payload)
-            script = script.replace("codex exec --ephemeral --sandbox workspace-write - >/dev/null", """
+            script = script.replace(repository.CODEX, """
+printf '%s' '{"title":"Update example logic and rename the asset","summary":"Move the legacy asset and update the example.","door":"two-way","radius":"Example users","rollback":"Revert the commit."}' > "$1.message"
 test ! -e private
 test "$(cat example.py)" = "a = 1"
 printf 'a = 2\\n' > example.py
@@ -99,6 +100,8 @@ printf '\\000\\001' > 'assets/new file'
         path = self.dest / "result.json"
         data = json.loads(path.read_text())
         content = publish.evidence(w, path, data)
+        with self.assertRaisesRegex(w.Halt, "description"):
+            publish.evidence(w, path, dict(data, pr_details=dict(data["pr_details"], title="Changed")))
         self.assertIn(b"assets/new file", content)
         self.assertNotIn(b"uncommitted", content)
         from types import SimpleNamespace
@@ -165,7 +168,12 @@ printf '\\000\\001' > 'assets/new file'
             data = create.call_args.args[1]
             self.assertEqual(data["tree"], require("git", "-C", remote, "rev-parse", "agent/3-issue^{tree}"))
             self.assertEqual(len(pushes), 1)
-            self.assertIn("Git tree", publish.draft_text(data, "head", "url")[1])
+            title, body = publish.draft_text(data, "head", "url")
+            self.assertEqual(title, "Update example logic and rename the asset")
+            self.assertEqual(require("git", "-C", remote, "log", "-1", "--format=%s", "agent/3-issue"), title)
+            self.assertIn("Git tree", body)
+            self.assertIn("assets/new file", body)
+            self.assertIn("## Merge Danger", body)
             default_profile.trust_path(w, "example/site").rename(self.root / "revoked.json")
             with self.assertRaisesRegex(w.Halt, "trust changed"):
                 w.assign("example/site", 3, False, resume=True)
