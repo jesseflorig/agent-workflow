@@ -591,6 +591,16 @@ class Trials(unittest.TestCase):
     def test_explicit_generation_retry(self):
         self.run_assignment_case(False, retry=True)
 
+    def test_generation_timeout_reports_only_fixed_indicators(self):
+        import assignment
+        timeout = subprocess.TimeoutExpired('codex', 600, output=b'private prompt',
+                                            stderr=b'Reconnecting 1/5: private response')
+        with patch.object(w, 'sbx'), patch.object(w, 'command', side_effect=timeout):
+            with self.assertRaises(assignment.GenerationTimeout) as caught:
+                assignment.generate(w, 'worker', b'body {}', 'brief')
+        self.assertEqual(str(caught.exception),
+                         'Codex exceeded 600s (reconnecting). Inspect the worker before retrying.')
+
     def test_only_generation_uses_extended_timeout(self):
         import assignment
         with patch.object(w, 'sbx'), patch.object(w, 'command', side_effect=subprocess.TimeoutExpired('codex', 600)) as run:

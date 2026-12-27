@@ -77,8 +77,19 @@ def generate(w, name, content, brief, *, revise=False, file="style.css"):
             "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
             f"Edit only {file} in this directory. " + scope + "No network or installs. " + brief,
             timeout=limit)
-    except subprocess.TimeoutExpired:
-        raise GenerationTimeout(f"Codex exceeded {limit}s. Inspect the worker before retrying.") from None
+    except subprocess.TimeoutExpired as exc:
+        # Partial streams can contain prompts, credentials and model output.
+        # Report only fixed indicators, never the matching text.
+        streams = [x.decode(errors="ignore") if isinstance(x, bytes) else x or ""
+                   for x in (exc.stdout, exc.stderr)]
+        output = "\n".join(streams).lower()
+        markers = ("reading prompt from stdin", "reconnecting", "unauthorized",
+                   "insufficient_quota", "rate limit", "stream disconnected",
+                   "permission denied", "certificate", "turn.started", "turn.completed")
+        signals = [marker for marker in markers if marker in output]
+        detail = ", ".join(signals) or ("unclassified output" if output else "no output")
+        raise GenerationTimeout(
+            f"Codex exceeded {limit}s ({detail}). Inspect the worker before retrying.") from None
     if result[0]:
         raise w.Halt("Worker execution failed")
     encoded = w.sbx(*args, "sh", "-ec",
