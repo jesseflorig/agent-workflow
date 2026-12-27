@@ -31,7 +31,7 @@ class Sync(unittest.TestCase):
         (root/worker).mkdir()
         self.data = dict(repo=self.repo, issue=4, worker=worker, stage="review", time="1",
                          branch="main", candidate=hashlib.sha256(b"verified").hexdigest(),
-                         base="c"*40, profile="source-link")
+                         base="c"*40, profile="page", file="index.html")
         w.save(self.record, self.data)
         self.receipt = dict(branch="agent/4-link", head="a"*40, candidate=self.data["candidate"],
                             pr=dict(number=9))
@@ -61,20 +61,20 @@ class Sync(unittest.TestCase):
         self.command.assert_not_called()
 
     def question(self):
-        self.data["profile"] = "resume-label"
+        self.data["profile"] = "example"
         w.save(self.record, self.data)
         node = dict(databaseId=123, updatedAt="today", author={"__typename": "User"},
-                    body="Move PDF to the Resume title instead? private text")
+                    body="Is the default level safe? private text")
         self.pr["comments"]["nodes"] = [node, dict(node, author={"__typename": "Bot"})]
         self.assertEqual(self.cli("sync", self.repo, "4"), 0)
         self.assertNotIn("reply", json.loads(self.snapshot.read_text())["feedback"][0])
-        with patch("reply_model.generate", return_value="Keep Resume (PDF) visible.") as gen:
+        with patch("reply_model.generate", return_value="Keep the default level.") as gen:
             for _ in range(2):
                 self.assertEqual(self.cli("sync", self.repo, "4", "--draft-reply", "issuecomment-123"), 0)
             gen.assert_called_once_with(w, self.data, node["body"])
         item, = json.loads(self.snapshot.read_text())["feedback"]
         self.assertEqual(item["kind"], "question")
-        self.assertIn("Resume (PDF)", item["reply"])
+        self.assertIn("default level", item["reply"])
         self.assertNotIn("private text", self.snapshot.read_text() + self.output.getvalue())
         self.command.assert_not_called()
         return node, item["key"]

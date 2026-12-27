@@ -624,7 +624,7 @@ def main():
     assignment.add_argument("--local-only", action="store_true", help="Stop after verification without publishing")
     assignment.add_argument("--dry-run", action="store_true",
                             help="Save a local preview without reserving work or starting a worker")
-    revise = sub.add_parser("revise", help="Revise a reviewed stylesheet from a pinned preview",
+    revise = sub.add_parser("revise", help="Revise an append-only assignment from a pinned preview",
                             allow_abbrev=False)
     revise.add_argument("repo")
     revise.add_argument("number", type=int)

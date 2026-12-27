@@ -21,7 +21,7 @@ class SandboxReply(unittest.TestCase):
         home.mkdir()
         (root/"approvals").mkdir()
         self.data = dict(worker=name, repo="example/site", visibility="PUBLIC", issue=5,
-                         profile="resume-label", base="a"*40, branch="main", content_sha256="b"*64)
+                         profile="example", context="Reviewed project facts.", base="a"*40, branch="main", content_sha256="b"*64)
         w.save(root/"approvals"/("b"*64+".json"), self.data)
         w.save(home/"state.json", dict(stage="passed", scoped_key=True))
         stack.enter_context(patch.object(w, "check_assignment", return_value=self.data))

@@ -4,6 +4,7 @@ import re
 import subprocess
 
 import assignment
+import task_spec
 
 
 REQUEST = """
@@ -47,16 +48,6 @@ print(parts[0])
 
 DRAFT_VERSION = 3
 
-CONTEXT = {
-    "resume-label": 'The requirement is a visible Resume (PDF) link with PDF in its accessible '
-                    'name. Preserve destination, target and hover styling. The hover selector '
-                    'is a[title="Resume"]:hover. Only the visible label changed. Title alone cannot meet the visible '
-                    'PDF requirement or reliably supply PDF in the accessible name. Changing title '
-                    'also stops that exact CSS selector matching. Quote the required label exactly as `Resume (PDF)` including parentheses.',
-    "source-link": "Only the footer Source destination changed to the canonical repository.",
-    "gradient": "The change adds a monochrome gradient with reduced-motion support.",
-}
-
 SENSITIVE = re.compile(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|bearer\s|https?://\S+\?|"
                        r"(?:token|password|api[_-]?key)\s*[:=])|@|/Users/|[A-Za-z0-9_-]{48,}")
 
@@ -75,8 +66,11 @@ def generate(w, data, text):
     name = data["worker"]
     home = w.ROOT / name
     approval = json.loads((w.ROOT / "approvals" / (data["content_sha256"] + ".json")).read_text())
-    profile = data.get("profile", "gradient")
-    if (assignment.matching(w, data, approval) != home or profile != approval.get("profile", "gradient")
+    context = approval.get("context", approval.get("brief", ""))
+    if (assignment.matching(w, data, approval) != home or not context
+            or not isinstance(context, str) or len(context) > 2000 or SENSITIVE.search(context)
+            or data.get("profile") != approval.get("profile")
+            or (data.get("contract") and data["contract"] != task_spec.fingerprint(approval))
             or data["visibility"] != "PUBLIC"):
         raise w.Halt("Expected an approved public assignment")
     assignment.matching(w, w.check_assignment(data["repo"], data["issue"]), approval)
@@ -97,7 +91,7 @@ def generate(w, data, text):
                    "Evaluate the exact proposal against every requirement first. Clearly reject "
                    "conflicts. Do not promise edits or assume alternative markup. "
                    "Use only the supplied project facts and general knowledge. Return only the reply. "
-                   + CONTEXT[profile],
+                   + context,
                    input=json.dumps({"comment": text}))
     w.check_scope(name)
     with w.active(name):

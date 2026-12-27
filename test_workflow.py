@@ -576,7 +576,7 @@ class Trials(unittest.TestCase):
     def test_assignment_failed_preflight_never_calls_model(self):
         self.run_assignment_case(True)
 
-    def test_revision_uses_reviewed_css_and_preserves_first_result(self):
+    def test_revision_uses_reviewed_input_and_preserves_first_result(self):
         self.run_assignment_case(False, 'success')
 
     def test_revision_stops_when_head_moves_before_generation(self):
@@ -637,16 +637,21 @@ class Trials(unittest.TestCase):
         w.save(home / 'state.json', dict(self.state(), scoped_key=True))
         receipt = dict(repo='example/site', issue=8, base='a'*40, branch='main',
                        visibility='PUBLIC', content_sha256='b'*64, stage='preview')
-        css = b'body {}\n'
-        candidate = css + b'body { background: linear-gradient(white, silver); }\n'
-        approval = dict(receipt, worker=name, brief='approved')
+        original = b'[settings]\n'
+        candidate = original + b'level=1\n'
+        approval = dict(receipt, worker=name, brief='approved', mode='append', file='sample.ini',
+                        profile='example', title='Update settings', summary='Test change', context='Example',
+                        source_sha256=hashlib.sha256(original).hexdigest(), source_bytes=len(original),
+                        check='checks/verify.py', check_sha256=hashlib.sha256(b'check').hexdigest())
+        check = ('check', approval['source_sha256'], str(len(original)))
         (self.root/'approvals').mkdir()
         w.save(self.root/'approvals'/('b'*64+'.json'), approval)
         with contextlib.ExitStack() as stack:
             for key in ('check_scope', 'openai_entry', 'preflight', 'reuse_worker'):
                 stack.enter_context(patch.object(w, key, return_value=True))
             stack.enter_context(patch.object(w, 'check_assignment', side_effect=lambda *_: receipt.copy()))
-            stack.enter_context(patch.object(assignment, 'source', return_value=css))
+            stack.enter_context(patch.object(assignment, 'source', return_value=original))
+            stack.enter_context(patch.object(assignment, 'read_file', return_value=b'check'))
             auto = stack.enter_context(patch('publish.automatic', return_value=0))
             gen = stack.enter_context(patch.object(assignment, 'generate', return_value=candidate))
             verify = stack.enter_context(patch.object(assignment, 'verify', return_value='peer'))
@@ -687,9 +692,9 @@ class Trials(unittest.TestCase):
                 return
             self.cli('assign', 'example/site', '8')
             auto.assert_called_once()
-            verify.assert_called_once_with(w, home, candidate, approval)
-            self.assertEqual((dest/'style.css').read_bytes(), candidate)
-            self.assertIn('+body', (dest/'candidate.patch').read_text())
+            verify.assert_called_once_with(w, home, candidate, approval, check)
+            self.assertEqual((dest/'sample.ini').read_bytes(), candidate)
+            self.assertIn('+level', (dest/'candidate.patch').read_text())
             self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'review')
             with self.assertRaisesRegex(w.Halt, 'already reserved'):
                 self.cli('assign', 'example/site', '8')
@@ -697,17 +702,17 @@ class Trials(unittest.TestCase):
             if not revision:
                 return
             initial = (dest/'result.json').read_bytes()
-            deployed = css + b'body { background: silver; }\n'
-            revised = css + b'body { background: linear-gradient(gray, white); }\n'
+            deployed = original + b'level=2\n'
+            revised = original + b'level=3\n'
             feedback = self.root/'feedback.txt'
-            feedback.write_text('More contrast')
+            feedback.write_text('Increase level')
             head = 'c'*40
-            args = ('revise', 'example/site', '8', '--branch', 'agent/8-gradient',
+            args = ('revise', 'example/site', '8', '--branch', 'agent/8-example',
                     '--head', head, '--feedback-file', str(feedback))
             gen.reset_mock()
             verify.reset_mock()
             gen.return_value = deployed if revision == 'unchanged' else revised
-            stack.enter_context(patch.object(assignment, 'read_file', return_value=deployed))
+            stack.enter_context(patch.object(assignment, 'read_file', side_effect=lambda *a: b'check' if a[-1].endswith('.py') else deployed))
             remote = stack.enter_context(patch.object(w, 'require', return_value=head))
             self.cli(*args, '--dry-run')
             gen.assert_not_called()
@@ -716,8 +721,8 @@ class Trials(unittest.TestCase):
                 remote.side_effect = [head] * (1 if revision == 'stale' else 2) + ['d'*40]
             if revision == 'success':
                 self.cli(*args)
-                verify.assert_called_once_with(w, home, revised, approval)
-                self.assertIn('More contrast', gen.call_args.args[3])
+                verify.assert_called_once_with(w, home, revised, approval, check)
+                self.assertIn('Increase level', gen.call_args.args[3])
                 self.assertEqual(gen.call_args.args[2], deployed)
                 with self.assertRaisesRegex(w.Halt, 'already reserved'):
                     self.cli(*args)
@@ -731,9 +736,9 @@ class Trials(unittest.TestCase):
             self.assertEqual((dest/'result.json').read_bytes(), initial)
             record = json.loads((folder/'result.json').read_text())
             self.assertEqual(record['reviewed_head'], head)
-            self.assertNotIn('More contrast', str(record))
+            self.assertNotIn('Increase level', str(record))
             if revision == 'success':
-                self.assertIn('-body { background: silver;', (folder/'candidate.patch').read_text())
+                self.assertIn('-level=2', (folder/'candidate.patch').read_text())
             else:
                 self.assertFalse((folder/'candidate.patch').exists())
 
@@ -744,31 +749,6 @@ class Trials(unittest.TestCase):
         for key in assignment.FIELDS:
             with self.assertRaises(w.Halt):
                 assignment.matching(w, dict(approved, **{key: 'changed'}), approved)
-
-    def test_assignment_rejects_unexpected_css(self):
-        import assignment
-        for candidate in (b'changed', b'base', b'base @import "remote";', b'base </style>',
-                          b'base url(remote)', b'base' + b'x'*4097):
-            with self.assertRaises(w.Halt):
-                assignment.validate(w, b'base', candidate + b"\n")
-
-    def test_gradient_verifier_checks_baseline_and_motion(self):
-        import assignment
-        import hashlib
-        css = b'body {}\n'
-        extra = (b'body {background:linear-gradient(white,silver)}\n'
-                 b'@media (prefers-reduced-motion: no-preference){body{animation: drift 4s}}\n'
-                 b'@keyframes drift {to {background-position:100%}}\n')
-        for data in (css + extra, css, b'changed' + extra, css + extra.replace(b'4s', b'4s infinite')):
-            (self.root/'style.css').write_bytes(data)
-            result = subprocess.run([w.sys.executable, '-c', assignment.GRADIENT_CHECK,
-                                     hashlib.sha256(css).hexdigest(), str(len(css))],
-                                    cwd=self.root, capture_output=True, text=True)
-            if data == css + extra:
-                self.assertEqual(result.returncode, 0)
-                self.assertEqual(result.stdout.strip(), hashlib.sha256(data).hexdigest())
-            else:
-                self.assertNotEqual(result.returncode, 0)
 
     def test_local_issue_review_lists_only_matching_records(self):
         folder = self.root/'assignment-example'
@@ -799,7 +779,7 @@ class Trials(unittest.TestCase):
         path = folder/'result.json'
         w.save(path, dict(repo='example/site', issue=8, worker=worker, time='1',
                           stage='review', base='a'*40, candidate=hashlib.sha256(css).hexdigest()))
-        return path, ('example/site', '8', '--branch', 'agent/8-gradient', '--head', 'b'*40)
+        return path, ('example/site', '8', '--branch', 'agent/8-example', '--head', 'b'*40)
 
     def test_decision_cycle_preserves_history_and_avoids_duplicate_writes(self):
         path, args = self.decision_fixture()
@@ -829,7 +809,7 @@ class Trials(unittest.TestCase):
         (folder/'style.css').write_bytes(b'body {}\n')
         revision = folder/'result.json'
         w.save(revision, dict(json.loads(parent), time='2', stage='deferred', decision='declined',
-                              decision_time='3', saved_head='b'*40, review_branch='agent/8-gradient'))
+                              decision_time='3', saved_head='b'*40, review_branch='agent/8-example'))
         with patch('assignment.read_file', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
             with self.assertRaisesRegex(w.Halt, 'commit mismatch'):
                 self.cli('restore', *args[:-1], 'c'*40)
@@ -860,5 +840,5 @@ class Trials(unittest.TestCase):
         (self.root/'approvals').mkdir()
         w.save(self.root/'approvals'/('d'*64+'.json'), data)
         with self.assertRaisesRegex(w.Halt, 'Review deferred'):
-            assignment.run(w, data, False, ('agent/8-gradient', 'b'*40, 'feedback'))
+            assignment.run(w, data, False, ('agent/8-example', 'b'*40, 'feedback'))
         self.assertFalse(self.calls)

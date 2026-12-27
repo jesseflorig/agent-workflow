@@ -13,19 +13,24 @@ import workflow as w
 
 
 class Publication(unittest.TestCase):
-    def test_browser_results_bound_to_base_and_candidate(self):
-        data = dict(profile="resume-label", issue=5, base="base", candidate="digest")
+    def test_report_results_bound_to_base_and_candidate(self):
+        data = dict(file="example.txt", issue=5, base="base", candidate="digest",
+                    report=dict(expected=dict(widths=[320, 607, 608, 1024], name="Example", overflow=0),
+                                summary="zero horizontal overflow"))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "result.json"
-            self.assertFalse(publish.browser_passed(path, data))
-            receipt = dict(base="base", candidate="digest", name="Resume (PDF)",
-                           overflow=0, widths=[320, 607, 608, 1024])
+            self.assertFalse(publish.report_passed(path, data))
+            receipt = dict(base="base", candidate="digest")
             for change in ({}, {"base": "old"}, {"candidate": "other"}, {"overflow": 1},
                            {"widths": [320]}, {"name": "Resume"}):
-                path.with_name("browser.json").write_text(json.dumps({**receipt, **change}))
-                passed = publish.browser_passed(path, data)
+                results = dict(data["report"]["expected"])
+                results.update({k: v for k, v in change.items() if k in results})
+                row = dict(receipt, results=results)
+                row.update({k: v for k, v in change.items() if k in receipt})
+                path.with_name("report.json").write_text(json.dumps(row))
+                passed = publish.report_passed(path, data)
                 self.assertEqual(passed, not change)
-                _, body = publish.draft_text(dict(data, browser_passed=passed), "head", "url")
+                _, body = publish.draft_text(dict(data, report_passed=passed), "head", "url")
                 self.assertEqual("zero horizontal overflow" in body, passed)
 
     def git(self, *args):
@@ -45,7 +50,7 @@ class Publication(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.site = self.root/"site"
         self.site.mkdir()
-        self.git("init", "-b", "agent/8-gradient")
+        self.git("init", "-b", "agent/8-change")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
         self.remote = str(self.root/"remote.git")
@@ -59,12 +64,12 @@ class Publication(unittest.TestCase):
         (self.dest/"style.css").write_bytes(self.css)
         worker, peer = "trial-" + "a"*12, "peer-" + "b"*12
         digest = hashlib.sha256(self.css).hexdigest()
-        self.data = dict(repo="example/site", issue=8, branch="main", base=base,
+        self.data = dict(repo="example/site", issue=8, file="style.css", profile="change", branch="main", base=base,
                          content_sha256="f"*64, visibility="PUBLIC", worker=worker,
                          verifier=peer, candidate=digest, time="1", stage="review")
         self.proof = self.root/worker/peer/"result.json"
         self.proof.parent.mkdir(parents=True)
-        w.save(self.proof, dict(worker=worker, peer=peer, candidate=digest, stage="passed"))
+        w.save(self.proof, dict(worker=worker, peer=peer, candidate=digest, profile="change", stage="passed"))
         self.stack.enter_context(patch.object(w, "ROOT", self.root))
         self.stack.enter_context(patch.object(w, "check_assignment", return_value=self.data.copy()))
         self.stack.enter_context(patch.object(w, "require", side_effect=self.dispatch))
@@ -78,7 +83,7 @@ class Publication(unittest.TestCase):
     def draft(self):
         repo = dict(full_name=self.data["repo"])
         return dict(state="open", number=42, draft=True,
-                    head=dict(ref="agent/8-gradient", sha=self.head, repo=repo),
+                    head=dict(ref="agent/8-change", sha=self.head, repo=repo),
                     base=dict(ref="main", sha=self.data["base"], repo=repo))
 
     def successful_preview(self):
@@ -91,14 +96,14 @@ class Publication(unittest.TestCase):
             if "POST" in args:
                 self.assertIn("repos/example/site/pulls", args)
                 self.assertIn("draft=true", args)
-                self.assertIn("head=agent/8-gradient", args)
+                self.assertIn("head=agent/8-change", args)
                 self.assertIn("base=main", args)
                 self.assertFalse(self.pulls)
                 self.posts.append(args)
                 self.pulls.append(self.draft())
                 return json.dumps(self.pulls[0])
             if "/pulls?" in args[-1]:
-                self.assertIn("head=example%3Aagent%2F8-gradient", args[-1])
+                self.assertIn("head=example%3Aagent%2F8-change", args[-1])
                 return json.dumps(self.pulls)
             return json.dumps(self.statuses if "/statuses?" in args[-1] else self.deployments)
         self.assertEqual(args[:2], ("git", "-C"))
@@ -116,7 +121,7 @@ class Publication(unittest.TestCase):
     def cli(self, *options):
         w.save(self.dest/"result.json", self.data)
         with patch("sys.argv", ["agent", "publish", "example/site", "8", "--checkout", str(self.site),
-                               "--branch", "agent/8-gradient", "--head", self.head, *options]):
+                               "--branch", "agent/8-change", "--head", self.head, *options]):
             return w.main()
 
     def test_dry_run_push_and_retry_with_delayed_preview(self):
@@ -157,7 +162,7 @@ class Publication(unittest.TestCase):
         self.git("branch", "-m", "unrelated")
         self.git("remote", "set-url", "origin", self.url)
         self.git("config", "user.email", "test@users.noreply.github.com")
-        args = publish.SimpleNamespace(checkout=self.dest / "site", branch="agent/8-gradient",
+        args = publish.SimpleNamespace(checkout=self.dest / "site", branch="agent/8-change",
                                        dry_run=False)
         def local(*args):
             return subprocess.run(args, check=True, capture_output=True, text=True).stdout.strip()
@@ -175,8 +180,24 @@ class Publication(unittest.TestCase):
             self.assertEqual(w.assign("example/site", 8, False, local_only=True), 0)
             auto.assert_not_called()
 
+    def test_publication_requires_same_approved_contract(self):
+        import task_spec
+        approval = dict(self.data, title="Update", summary="Verified change")
+        self.data.update(title="Update", summary="Verified change", contract=task_spec.fingerprint(approval))
+        folder = self.root / "approvals"
+        folder.mkdir()
+        path = folder / (self.data["content_sha256"] + ".json")
+        w.save(path, approval)
+        proof = json.loads(self.proof.read_text())
+        w.save(self.proof, dict(proof, contract=self.data["contract"], file=self.data["file"]))
+        self.assertEqual(self.cli("--dry-run"), 0)
+        w.save(path, dict(approval, title="New title"))
+        with self.assertRaisesRegex(w.Halt, "approval changed"):
+            self.cli()
+        self.assertEqual(self.pushes, 0)
+
     def test_existing_branch_blocks_first_push(self):
-        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-change")
         with self.assertRaisesRegex(w.Halt, "remote branch"):
             self.cli()
         self.assertEqual(self.pushes, 0)
@@ -228,9 +249,9 @@ class Publication(unittest.TestCase):
         self.assertEqual(publish.preview(w, "example/site", "0"*40)["state"], "unverified")
 
     def test_revision_rejects_extra_commits(self):
-        self.git("push", "origin", "HEAD:refs/heads/agent/8-gradient")
+        self.git("push", "origin", "HEAD:refs/heads/agent/8-change")
         parent = self.head
-        self.data.update(review_branch="agent/8-gradient", reviewed_head=parent)
+        self.data.update(review_branch="agent/8-change", reviewed_head=parent)
         self.head = self.commit(b"body {color: navy}\n")
         self.head = self.commit(self.css)
         with self.assertRaisesRegex(w.Halt, "one commit"):
@@ -238,8 +259,8 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.pushes, 0)
 
     def test_revision_recovers_after_status_error(self):
-        self.data.update(review_branch="agent/8-gradient", reviewed_head=self.data["base"])
-        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        self.data.update(review_branch="agent/8-change", reviewed_head=self.data["base"])
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-change")
         with patch.object(publish, "preview", side_effect=RuntimeError("offline")):
             with self.assertRaisesRegex(RuntimeError, "offline"):
                 self.cli()
@@ -252,12 +273,12 @@ class Publication(unittest.TestCase):
         (self.site/"index.html").write_bytes(b"old\n")
         self.git("add", "index.html")
         self.git("commit", "-m", "Add page")
-        self.data.update(base=self.git("rev-parse", "HEAD"), profile="source-link")
+        self.data.update(base=self.git("rev-parse", "HEAD"), file="index.html", profile="page")
         w.check_assignment.return_value = self.data.copy()
         html = b'<a href="https://github.com/example/site">Source</a>\n'
         self.data["candidate"] = hashlib.sha256(html).hexdigest()
         proof = json.loads(self.proof.read_text())
-        w.save(self.proof, dict(proof, candidate=self.data["candidate"], profile="source-link"))
+        w.save(self.proof, dict(proof, candidate=self.data["candidate"], file="index.html", profile="page"))
         (self.site/"index.html").write_bytes(html)
         self.git("commit", "-am", "Update page")
         self.head = self.git("rev-parse", "HEAD")
@@ -294,7 +315,7 @@ class Publication(unittest.TestCase):
 
     def test_closed_ready_wrong_base_and_ambiguous_prs_block_push(self):
         self.data["reviewed_head"] = self.data["base"]
-        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-change")
         for changes in (dict(state="closed"), dict(draft=False),
                         dict(base=dict(ref="other")), dict(number=12)):
             pr = self.draft()
@@ -320,17 +341,16 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.cli(), 1)
         self.assertFalse(self.posts)
 
-    def test_link_draft_describes_verified_change(self):
-        data = dict(self.data, profile="source-link", old_url="https://github.com/example/old")
+    def test_draft_uses_reviewed_metadata(self):
+        data = dict(self.data, file="notes.txt", title="Correct link", summary="Before A, after B")
         title, body = publish.draft_text(data, self.head, "https://demo.vercel.app")
-        self.assertIn("Source", title)
-        self.assertIn(data["old_url"], body)
-        self.assertIn("https://github.com/example/site", body)
-        self.assertIn("index.html", body)
+        self.assertEqual(title, data["title"])
+        self.assertIn(data["summary"], body)
+        self.assertIn("notes.txt", body)
 
     def test_revision_reuses_open_draft_without_editing_it(self):
         self.data["reviewed_head"] = self.data["base"]
-        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-gradient")
+        self.git("push", "origin", self.data["base"] + ":refs/heads/agent/8-change")
         self.pulls = [self.draft()]
         self.pulls[0]["head"]["sha"] = self.data["base"]
         self.successful_preview()

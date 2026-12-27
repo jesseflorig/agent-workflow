@@ -8,9 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import assignment
+import task_spec
 
 
 def evidence(w, path, data):
+    if "contract" in data:
+        approval = json.loads((w.ROOT / "approvals" / (data["content_sha256"] + ".json")).read_text())
+        assignment.matching(w, data, approval)
+        if (task_spec.fingerprint(approval) != data["contract"]
+                or any(approval.get(k) != data.get(k) for k in
+                       ("worker", "file", "profile", "title", "summary", "report"))):
+            raise w.Halt("Publication approval changed")
     verifier = data["verifier"]
     if not re.fullmatch("peer-[0-9a-f]{12}", verifier):
         raise w.Halt("Invalid verifier identity")
@@ -19,7 +27,9 @@ def evidence(w, path, data):
     digest = hashlib.sha256(content).hexdigest()
     if (proof["stage"] != "passed" or proof["peer"] != verifier
             or proof["worker"] != data["worker"] or proof["candidate"] != digest
-            or proof.get("profile", "gradient") != data.get("profile", "gradient")
+            or proof.get("profile") != data.get("profile")
+            or proof.get("contract") != data.get("contract")
+            or ("contract" in data and proof.get("file") != data["file"])
             or digest != data["candidate"]):
         raise w.Halt("Candidate and verifier evidence disagree")
     return content
@@ -99,36 +109,20 @@ def find_draft(w, data, branch, head, expected=None):
     return dict(number=pr["number"], url=f"https://github.com/{repo}/pull/{pr['number']}")
 
 
-def browser_passed(path, data):
-    receipt = path.with_name("browser.json")
-    if not receipt.is_file():
+def report_passed(path, data):
+    receipt = path.with_name("report.json")
+    if not receipt.is_file() or not data.get("report"):
         return False
     return json.loads(receipt.read_text()) == {
-        "base": data["base"], "candidate": data["candidate"],
-        "widths": [320, 607, 608, 1024], "name": "Resume (PDF)", "overflow": 0,
+        "base": data["base"], "candidate": data["candidate"], "results": data["report"]["expected"]
     }
 
 
 def draft_text(data, head, url):
-    if data.get("profile") == "resume-label":
-        title = "Identify the résumé as a PDF in the navigation"
-        details = ("The verifier confirmed the label is now Resume (PDF) and reversing that change "
-                   "reproduces the original HTML exactly. The local PDF resolved at the pinned commit. ")
-        if data.get("browser_passed"):
-            details += ("Chrome reported the accessible name “Resume (PDF)” and zero horizontal "
-                        "overflow at 320, 607, 608 and 1024 CSS pixels.")
-        else:
-            details += "Check the accessible name and horizontal overflow at 320, 607, 608 and 1024 CSS pixels."
-    elif data.get("profile") == "source-link":
-        title = "Point the footer Source link directly to the canonical repository"
-        details = "The verifier checked all eight links and confirmed only the Source destination changed."
-        old = data.get("old_url")
-        if old and re.fullmatch(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", old):
-            details += f"\n\n- Before — {old}\n- After — https://github.com/{data['repo']}"
-    else:
-        title = "Add a monochrome gradient with reduced-motion support"
-        details = ("The verifier checked the original stylesheet prefix and gradient and motion markers. "
-                   "Review appearance, contrast, keyboard focus and reduced motion in the preview.")
+    title = data.get("title", f"Address issue #{data['issue']}")
+    details = data.get("summary", "Verified the requested change.")
+    if data.get("report_passed"):
+        details += "\n\n" + data["report"]["summary"]
     body = (f"Refs #{data['issue']}\n\n{details}\n\n"
             f"Only `{assignment.filename(data)}` changed. The committed file matches the independent "
             f"verifier digest and passed `git diff --check`.\n\n[Vercel preview for `{head[:12]}`]({url})")
@@ -153,7 +147,7 @@ def automatic(w, receipt, dry_run):
     if path != w.ROOT / ("assignment-" + receipt["content_sha256"]) / "result.json":
         raise w.Halt("Expected the original verified assignment for this issue")
     assignment.matching(w, receipt, data)
-    branch = f"agent/{number}-{data.get('profile', 'gradient')}"
+    branch = f"agent/{number}-{data.get('profile', 'change')}"
     args = SimpleNamespace(repo=repo, number=number, branch=branch, head=data["base"],
                            checkout=path.parent / "site", dry_run=dry_run)
     return run(w, args, expected_review=(path, data))
@@ -226,8 +220,7 @@ def run(w, args, expected_review=None):
             if prior["content_sha256"] == data["content_sha256"]:
                 assignment.check_synced_state(w, record_path)
         content = evidence(w, path, data)
-        if data.get("profile") == "resume-label":
-            data = dict(data, browser_passed=browser_passed(path, data))
+        data = dict(data, report_passed=report_passed(path, data))
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
 

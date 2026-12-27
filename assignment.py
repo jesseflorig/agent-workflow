@@ -8,8 +8,8 @@ import re
 import secrets
 import subprocess
 
-import source_link
-import resume_label
+import task_spec
+from task_spec import filename
 
 # Only a reviewed host brief reaches Codex. GitHub text is fingerprinted, never executed.
 FIELDS = ("repo", "issue", "base", "branch", "content_sha256", "visibility")
@@ -25,11 +25,6 @@ def matching(w, receipt, approval):
     return w.ROOT / name
 
 
-def filename(data):
-    return {"gradient": "style.css", "source-link": "index.html",
-            "resume-label": "index.html"}[data.get("profile", "gradient")]
-
-
 def read_file(w, repo, commit, file):
     # Read a single pinned Git blob without checking out or running repository code.
     encoded = w.require("gh", "api", "--hostname", "github.com",
@@ -40,30 +35,18 @@ def read_file(w, repo, commit, file):
 
 def source(w, approval):
     file = filename(approval)
-    key = "html" if file == "index.html" else "css"
     data = read_file(w, approval["repo"], approval["base"], file)
-    if (len(data) != approval[key + "_bytes"] or len(data) > 32768
-            or hashlib.sha256(data).hexdigest() != approval[key + "_sha256"]):
+    if (len(data) != approval["source_bytes"] or len(data) > 32768 or b"\0" in data
+            or task_spec.digest(data) != approval["source_sha256"]):
         raise w.Halt("Unexpected source file")
+    data.decode()
     return data
 
 
-def validate(w, original, candidate):
-    if not candidate.startswith(original) or len(candidate) > len(original) + 4096:
-        raise w.Halt("Expected a bounded append-only stylesheet change")
-    extra = candidate[len(original):].decode()
-    if not candidate.endswith(b"\n") or not extra.strip() or re.search(r'url|@import|[<>\\]|/\*', extra, re.I):
-        raise w.Halt("Unexpected or empty CSS addition")
-    return extra
-
-
-def generate(w, name, content, brief, *, revise=False, file="style.css"):
-    scope = ("Replace only the previously appended gradient section starting at the second "
-             "body rule. Preserve the original prefix byte for byte. " if revise else "Append CSS only. ")
-    if file == "index.html":
-        scope = "Only one anchor is provided. Make the requested edit and preserve every other byte. "
-    else:
-        scope += "No comments, URLs or imports. "
+def generate(w, name, content, brief, *, revise=False, file="input.txt", mode="append"):
+    scope = "Replace only the previously appended section. " if revise else "Append only. "
+    if mode == "replace":
+        scope = "Only an approved fragment is provided. Preserve every unrelated byte. "
     folder = "/tmp/assignment-" + secrets.token_hex(8)
     run = ("exec", "--no-progress")
     w.sbx(*run, name, "sh", "-ec",
@@ -100,22 +83,7 @@ def generate(w, name, content, brief, *, revise=False, file="style.css"):
     return base64.b64decode("".join(encoded.split()), validate=True)
 
 
-GRADIENT_CHECK = r"""
-import hashlib, re, sys
-data = open("style.css", "rb").read()
-start = int(sys.argv[2])
-if hashlib.sha256(data[:start]).hexdigest() != sys.argv[1]:
-    sys.exit(1)
-extra = data[start:].decode()
-required = [r"gradient\(", r"@keyframes\s", r"prefers-reduced-motion:\s*no-preference",
-            r"animation\s*:", r"background"]
-if any(not re.search(pattern, extra) for pattern in required) or "infinite" in extra:
-    sys.exit(2)
-print(hashlib.sha256(data).hexdigest())
-"""
-
-
-def verify(w, home, candidate, approval):
+def verify(w, home, candidate, approval, check):
     # Use the existing peer lifecycle so list, stop and prune cover this verifier.
     peer = "peer-" + secrets.token_hex(6)
     root = home / peer
@@ -124,14 +92,8 @@ def verify(w, home, candidate, approval):
     folder = root / "worker"
     file = filename(approval)
     w.populate(folder, {file: candidate})
-    if approval.get("profile") == "resume-label":
-        check = (resume_label.CHECK, approval["pdf"], approval["html_sha256"])
-    elif file == "index.html":
-        check = (source_link.CHECK, approval["old_url"], "https://github.com/" + approval["repo"],
-                 approval["html_sha256"])
-    else:
-        check = (GRADIENT_CHECK, approval["css_sha256"], str(approval["css_bytes"]))
-    record = dict(peer=peer, worker=home.name, stage="checking", profile=approval.get("profile", "gradient"),
+    record = dict(peer=peer, worker=home.name, stage="checking", profile=approval["profile"],
+                  file=file, contract=task_spec.fingerprint(approval),
                   candidate=hashlib.sha256(candidate).hexdigest())
     w.save(root / "result.json", record)
     w.create(peer, folder, limited=True)
@@ -139,8 +101,10 @@ def verify(w, home, candidate, approval):
         w.check_scope(peer, verifier=True)
         w.preflight(peer, folder)
         result = w.sbx("exec", "--no-progress", "-w", str(folder), peer,
-                       "python3", "-c", *check)
-        if result != record["candidate"]:
+                       "python3", "-I", "-c", *check)
+        target = folder / file
+        if (result != record["candidate"] or target.is_symlink() or not target.is_file()
+                or target.stat().st_size != len(candidate) or target.read_bytes() != candidate):
             raise w.Halt("Verifier digest mismatch")
     record["stage"] = "passed"
     w.save(root / "result.json", record)
@@ -168,16 +132,18 @@ def revision_input(w, root, approval, original, revision, receipt):
     parent = json.loads((root / "result.json").read_text())
     if (parent["stage"] != "review" or parent["worker"] != approval["worker"]
             or any(parent[k] != approval[k] for k in FIELDS)
-            or hashlib.sha256((root / "style.css").read_bytes()).hexdigest() != parent["candidate"]):
+            or hashlib.sha256((root / filename(approval)).read_bytes()).hexdigest() != parent["candidate"]):
         raise w.Halt("Original review missing or changed")
     check_head(w, receipt["repo"], branch, head)
-    css = read_file(w, receipt["repo"], head, "style.css")
-    validate(w, original, css)
+    if parent.get("contract") != task_spec.fingerprint(approval):
+        raise w.Halt("Revision approval changed")
+    deployed = read_file(w, receipt["repo"], head, filename(approval))
+    task_spec.assemble(w, original, approval, original, deployed)
     digest = hashlib.sha256(feedback.encode()).hexdigest()
     receipt.update(review_branch=branch, reviewed_head=head, feedback_sha256=digest,
-                   reviewed_css=hashlib.sha256(css).hexdigest())
+                   reviewed_file=hashlib.sha256(deployed).hexdigest())
     dest = root / ("revision-" + head + "-" + digest)
-    return css, dest
+    return deployed, dest
 
 
 def check_synced_state(w, record):
@@ -203,7 +169,7 @@ def retry_history(w, dest, receipt, approval):
     if (previous["stage"] != "interrupted" or previous.get("last_stage") != "working"
             or previous.get("error") != "GenerationTimeout"
             or previous["worker"] != approval["worker"]
-            or previous.get("profile") != receipt.get("profile")
+            or previous.get("contract") != receipt.get("contract")
             or previous.get("candidate") or (dest / "candidate.patch").exists()
             or (dest / "publication.json").exists()):
         raise w.Halt("Only an interrupted generation timeout can be retried")
@@ -241,19 +207,14 @@ def run(w, receipt, dry_run, revision=None, retry=False):
         w.check_scope(name)
         if not w.openai_entry(name):
             raise w.Halt("Worker credential missing")
+        check = task_spec.prepare(w, approval, read_file)
         file = filename(approval)
+        receipt.update(file=file, profile=approval["profile"], contract=task_spec.fingerprint(approval),
+                       title=approval["title"], summary=approval["summary"], report=approval.get("report"))
         original = baseline = source(w, approval)
-        if file == "index.html":
-            if revision:
-                raise w.Halt("HTML assignments permit only the approved single change")
-            profile = approval["profile"]
-            handler = {"source-link": source_link, "resume-label": resume_label}[profile]
-            snippet = handler.fragment(w, original, approval)
-            receipt["profile"] = profile
-            if profile == "resume-label":
-                resume_label.check_pdf(w, approval)
-            else:
-                receipt["old_url"] = approval["old_url"]
+        snippet = task_spec.fragment(w, original, approval)
+        if revision and approval["mode"] != "append":
+            raise w.Halt("Exact replacement tasks cannot be revised")
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
@@ -286,17 +247,13 @@ def run(w, receipt, dry_run, revision=None, retry=False):
                 w.reuse_worker(name)
                 recheck()
                 record("working")
-                if file == "index.html":
-                    edited = generate(w, name, snippet, brief, file=file)
-                    candidate = handler.assemble(w, original, approval, snippet, edited)
-                else:
-                    candidate = generate(w, name, baseline, brief, revise=bool(revision))
+                edited = generate(w, name, baseline if revision else snippet, brief,
+                                  revise=bool(revision), file=file, mode=approval["mode"])
+            candidate = task_spec.assemble(w, original, approval, snippet, edited)
             if candidate == baseline:
                 raise w.Halt("Worker returned an unchanged file")
-            if file == "style.css":
-                validate(w, original, candidate)
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
-            peer = verify(w, home, candidate, approval)
+            peer = verify(w, home, candidate, approval, check)
             recheck()
             patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
                                          "a/" + file, "b/" + file)
@@ -314,12 +271,12 @@ def records(w, repo, number):
         parent = json.loads(path.read_text())
         if parent["repo"].lower() != repo.lower() or parent["issue"] != number:
             continue
-        yield path, parent
+        yield path, task_spec.historical(path, parent)
         for record in path.parent.glob("revision-*/result.json"):
             data = json.loads(record.read_text())
             if (data["repo"], data["issue"]) != (parent["repo"], parent["issue"]):
                 raise w.Halt("Revision identity mismatch")
-            yield record, data
+            yield record, task_spec.historical(record, data)
 
 
 def latest_review(w, repo, number):
@@ -335,7 +292,7 @@ def latest_review(w, repo, number):
 
 
 def decide(w, repo, number, branch, head, restore=False, dry_run=False):
-    """Record a local decision for the latest verified, published CSS candidate."""
+    """Record a local decision for the latest verified, published candidate."""
     validate_preview(w, number, branch, head)
     path, previous = latest_review(w, repo, number)
     worker = previous["worker"]
@@ -351,6 +308,8 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
             raise w.Halt("Deferred commit mismatch")
         if restore and previous["stage"] != "deferred":
             raise w.Halt("Only deferred reviews can be restored")
+        if not previous.get("file"):
+            raise w.Halt("Local candidate changed or missing")
         content = path.with_name(filename(previous)).read_bytes()
         if hashlib.sha256(content).hexdigest() != previous["candidate"]:
             raise w.Halt("Local candidate changed")
