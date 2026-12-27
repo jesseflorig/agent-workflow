@@ -47,10 +47,10 @@ def save(path, data):
     tmp.replace(path)
 
 
-def command(*args, interactive=False):
+def command(*args, interactive=False, timeout=120):
     if interactive:
         return subprocess.call(args), ""
-    p = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout.strip()
 
 
@@ -382,10 +382,10 @@ def check_assignment(repo, number):
                    branch=branch["name"], base=branch["target"]["oid"], stage="preview")
 
 
-def assign(repo, number, dry_run, revision=None):
+def assign(repo, number, dry_run, revision=None, retry=False):
     receipt = check_assignment(repo, number)
     import assignment
-    if assignment.run(sys.modules[__name__], receipt, dry_run, revision):
+    if assignment.run(sys.modules[__name__], receipt, dry_run, revision, retry):
         return 0
     path = ROOT / ("assignment-preview-" + secrets.token_hex(6) + ".json")
     save(path, receipt)
@@ -609,6 +609,8 @@ def main():
                                 allow_abbrev=False)
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
+    assignment.add_argument("--retry", action="store_true",
+                            help="Retry a timed-out assignment after reviewing the prior attempt")
     assignment.add_argument("--dry-run", action="store_true",
                             help="Save a local preview without reserving work or starting a worker")
     revise = sub.add_parser("revise", help="Revise a reviewed stylesheet from a pinned preview",
@@ -642,7 +644,7 @@ def main():
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
     if args.action == "assign":
-        return assign(args.repo, args.number, args.dry_run)
+        return assign(args.repo, args.number, args.dry_run, retry=args.retry)
     if args.action == "review" and args.number is not None:
         from assignment import review
         return review(sys.modules[__name__], args.id, args.number)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import subprocess
 
 import source_link
 import resume_label
@@ -69,9 +70,15 @@ def generate(w, name, content, brief, *, revise=False, file="style.css"):
           'umask 077; mkdir "$1"; printf %s "$2" | base64 -d > "$1/$3"',
           "stage", folder, base64.b64encode(content).decode(), file)
     args = (*run, "-w", folder, name)
-    result = w.command("caffeinate", "-i", "sbx", "--no-input", *args, "codex", "exec",
-                       "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
-                       f"Edit only {file} in this directory. " + scope + "No network or installs. " + brief)
+    limit = 600
+    try:
+        result = w.command(
+            "caffeinate", "-i", "sbx", "--no-input", *args, "codex", "exec",
+            "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
+            f"Edit only {file} in this directory. " + scope + "No network or installs. " + brief,
+            timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise GenerationTimeout(f"Codex exceeded {limit}s. Inspect the worker before retrying.") from None
     if result[0]:
         raise w.Halt("Worker execution failed")
     encoded = w.sbx(*args, "sh", "-ec",
@@ -169,10 +176,31 @@ def check_synced_state(w, record):
             raise w.Halt("PR already merged")
 
 
-def run(w, receipt, dry_run, revision=None):
+class GenerationTimeout(RuntimeError):
+    """Only model execution timeouts qualify for an explicit retry."""
+
+
+def retry_history(w, dest, receipt, approval):
+    path = dest / "result.json"
+    if not path.is_file():
+        raise w.Halt("No prior assignment to retry")
+    previous = json.loads(path.read_text())
+    matching(w, previous, approval)
+    if (previous["stage"] != "interrupted" or previous.get("last_stage") != "working"
+            or previous.get("error") != "GenerationTimeout"
+            or previous["worker"] != approval["worker"]
+            or previous.get("profile") != receipt.get("profile")
+            or previous.get("candidate") or (dest / "candidate.patch").exists()
+            or (dest / "publication.json").exists()):
+        raise w.Halt("Only an interrupted generation timeout can be retried")
+    history = previous.pop("prior_attempts", [])
+    return [*history, previous]
+
+
+def run(w, receipt, dry_run, revision=None, retry=False):
     path = w.ROOT / "approvals" / (receipt["content_sha256"] + ".json")
     if not path.is_file():
-        if dry_run and not revision:
+        if dry_run and not revision and not retry:
             return False
         raise w.Halt("Live assignment requires a reviewed host approval")
     approval = json.loads(path.read_text())
@@ -217,12 +245,15 @@ def run(w, receipt, dry_run, revision=None):
         if revision:
             baseline, dest = revision_input(w, dest, approval, original, revision, receipt)
             brief += "\nReviewed feedback supersedes conflicting design details:\n" + revision[2]
-        if dest.exists():
+        if retry:
+            receipt["prior_attempts"] = retry_history(w, dest, receipt, approval)
+        elif dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
         if dry_run:
             print("Approved", file, "and stopped worker checked")
             return False
-        dest.mkdir()
+        if not retry:
+            dest.mkdir()
 
         def recheck():
             matching(w, w.check_assignment(receipt["repo"], receipt["issue"]), approval)
@@ -259,8 +290,8 @@ def run(w, receipt, dry_run, revision=None):
             (dest / file).write_bytes(candidate)
             record("review", verifier=peer)
             return True
-        except BaseException:
-            record("interrupted", last_stage=receipt["stage"])
+        except BaseException as error:
+            record("interrupted", last_stage=receipt["stage"], error=type(error).__name__)
             raise
 
 
@@ -341,7 +372,9 @@ def review(w, repo, number):
         entry = dict(time=data["time"], stage=data["stage"],
                      input_commit=data.get("reviewed_head", data["base"]),
                      candidate=data.get("candidate"), record=str(record))
-        for field in ("review_branch", "saved_head", "decision", "decision_time", "decisions"):
+        if data.get("prior_attempts"):
+            entry["prior_attempts"] = len(data["prior_attempts"])
+        for field in ("last_stage", "error", "review_branch", "saved_head", "decision", "decision_time", "decisions"):
             if field in data:
                 entry[field] = data[field]
         if data["stage"] in ("review", "deferred"):

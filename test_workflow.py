@@ -588,7 +588,17 @@ class Trials(unittest.TestCase):
     def test_revision_rejects_unchanged_candidate(self):
         self.run_assignment_case(False, 'unchanged')
 
-    def run_assignment_case(self, fail, revision=None):
+    def test_explicit_generation_retry(self):
+        self.run_assignment_case(False, retry=True)
+
+    def test_only_generation_uses_extended_timeout(self):
+        import assignment
+        with patch.object(w, 'sbx'), patch.object(w, 'command', side_effect=subprocess.TimeoutExpired('codex', 600)) as run:
+            with self.assertRaises(assignment.GenerationTimeout):
+                assignment.generate(w, 'worker', b'body {}', 'brief')
+            self.assertEqual(run.call_args.kwargs['timeout'], 600)
+
+    def run_assignment_case(self, fail, revision=None, retry=False):
         import assignment
         import hashlib
         name = self.lifecycle_fixture()
@@ -612,10 +622,32 @@ class Trials(unittest.TestCase):
             gen.assert_not_called()
             dest = self.root/('assignment-'+'b'*64)
             self.assertFalse(dest.exists())
+            if retry:
+                gen.side_effect = assignment.GenerationTimeout('timed out')
+                with self.assertRaises(assignment.GenerationTimeout):
+                    self.cli('assign', 'example/site', '8')
+                before = (dest/'result.json').read_bytes()
+                with self.assertRaisesRegex(w.Halt, 'already reserved'):
+                    self.cli('assign', 'example/site', '8')
+                self.cli('assign', 'example/site', '8', '--retry', '--dry-run')
+                self.assertEqual(before, (dest/'result.json').read_bytes())
+                gen.assert_called_once()
+                verify.assert_not_called()
+                gen.side_effect = None
+                self.cli('assign', 'example/site', '8', '--retry')
+                result = json.loads((dest/'result.json').read_text())
+                self.assertEqual(result['prior_attempts'], [json.loads(before)])
+                self.assertEqual(result['stage'], 'review')
+                with self.assertRaisesRegex(w.Halt, 'Only an interrupted'):
+                    self.cli('assign', 'example/site', '8', '--retry')
+                self.assertEqual(gen.call_count, 2)
+                return
             if fail:
                 w.preflight.side_effect = w.Halt('isolation failed')
                 with self.assertRaisesRegex(w.Halt, 'isolation failed'):
                     self.cli('assign', 'example/site', '8')
+                with self.assertRaisesRegex(w.Halt, 'Only an interrupted'):
+                    self.cli('assign', 'example/site', '8', '--retry')
                 gen.assert_not_called()
                 verify.assert_not_called()
                 self.assertEqual(json.loads((dest/'result.json').read_text())['stage'], 'interrupted')
