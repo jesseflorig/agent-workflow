@@ -602,7 +602,7 @@ def main():
         decision.add_argument("--dry-run", action="store_true", help="Verify without recording a decision")
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
-    assignment = sub.add_parser("assign", help="Run an approved stylesheet assignment or preview eligibility",
+    assignment = sub.add_parser("assign", help="Run an approved assignment or preview eligibility",
                                 allow_abbrev=False)
     assignment.add_argument("repo")
     assignment.add_argument("number", type=int)
@@ -616,7 +616,7 @@ def main():
     revise.add_argument("--head", required=True, help="Full reviewed commit SHA")
     revise.add_argument("--feedback-file", type=Path, required=True, help="Reviewed plain text for the worker")
     revise.add_argument("--dry-run", action="store_true", help="Validate without worker execution")
-    publish = sub.add_parser("publish", help="Push a verified CSS commit and check its Vercel preview",
+    publish = sub.add_parser("publish", help="Push a verified single-file commit and check its Vercel preview",
                              allow_abbrev=False)
     publish.add_argument("repo")
     publish.add_argument("number", type=int)

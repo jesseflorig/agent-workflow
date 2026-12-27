@@ -641,7 +641,7 @@ class Trials(unittest.TestCase):
             gen.reset_mock()
             verify.reset_mock()
             gen.return_value = deployed if revision == 'unchanged' else revised
-            stack.enter_context(patch.object(assignment, 'stylesheet', return_value=deployed))
+            stack.enter_context(patch.object(assignment, 'read_file', return_value=deployed))
             remote = stack.enter_context(patch.object(w, 'require', return_value=head))
             self.cli(*args, '--dry-run')
             gen.assert_not_called()
@@ -738,7 +738,7 @@ class Trials(unittest.TestCase):
     def test_decision_cycle_preserves_history_and_avoids_duplicate_writes(self):
         path, args = self.decision_fixture()
         before = path.read_bytes()
-        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
+        with patch('assignment.read_file', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
             self.cli('reject', '--defer', *args, '--dry-run')
             self.assertEqual(path.read_bytes(), before)
             self.cli('reject', '--defer', *args)
@@ -764,7 +764,7 @@ class Trials(unittest.TestCase):
         revision = folder/'result.json'
         w.save(revision, dict(json.loads(parent), time='2', stage='deferred', decision='declined',
                               decision_time='3', saved_head='b'*40, review_branch='agent/8-gradient'))
-        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
+        with patch('assignment.read_file', return_value=b'body {}\n'), patch.object(w, 'require', return_value='b'*40):
             with self.assertRaisesRegex(w.Halt, 'commit mismatch'):
                 self.cli('restore', *args[:-1], 'c'*40)
             self.cli('restore', *args)
@@ -774,10 +774,10 @@ class Trials(unittest.TestCase):
     def test_decision_refuses_stale_or_modified_candidate(self):
         path, args = self.decision_fixture()
         before = path.read_bytes()
-        with patch('assignment.stylesheet', return_value=b'wrong'):
-            with self.assertRaisesRegex(w.Halt, 'Published stylesheet'):
+        with patch('assignment.read_file', return_value=b'wrong'):
+            with self.assertRaisesRegex(w.Halt, 'Published file'):
                 self.cli('reject', '--defer', *args)
-        with patch('assignment.stylesheet', return_value=b'body {}\n'), patch.object(w, 'require', return_value='c'*40):
+        with patch('assignment.read_file', return_value=b'body {}\n'), patch.object(w, 'require', return_value='c'*40):
             with self.assertRaisesRegex(w.Halt, 'branch moved'):
                 self.cli('reject', '--defer', *args)
         path.with_name('style.css').write_bytes(b'changed')

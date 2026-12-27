@@ -133,7 +133,7 @@ class Publication(unittest.TestCase):
     def test_commit_must_match_verified_bytes(self):
         self.data["reviewed_head"] = self.head
         self.head = self.commit(b"body {color: green}\n")
-        with self.assertRaisesRegex(w.Halt, "verified stylesheet"):
+        with self.assertRaisesRegex(w.Halt, "verified file"):
             self.cli()
         self.assertEqual(self.pushes, 0)
 
@@ -166,3 +166,22 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.cli(), 1)
         self.assertEqual(self.pushes, 1)
         self.assertEqual(self.git("ls-remote", self.remote).split()[0], self.head)
+
+    def test_html_profile_publishes_only_verified_index(self):
+        (self.site/"index.html").write_bytes(b"old\n")
+        self.git("add", "index.html")
+        self.git("commit", "-m", "Add page")
+        self.data.update(base=self.git("rev-parse", "HEAD"), profile="source-link")
+        w.check_assignment.return_value = self.data.copy()
+        html = b'<a href="https://github.com/example/site">Source</a>\n'
+        self.data["candidate"] = hashlib.sha256(html).hexdigest()
+        proof = json.loads(self.proof.read_text())
+        w.save(self.proof, dict(proof, candidate=self.data["candidate"], profile="source-link"))
+        (self.site/"index.html").write_bytes(html)
+        self.git("commit", "-am", "Update page")
+        self.head = self.git("rev-parse", "HEAD")
+        (self.dest/"index.html").write_bytes(html)
+        self.assertEqual(self.cli("--dry-run"), 0)
+        self.assertEqual(self.pushes, 0)
+        self.assertEqual(self.cli(), 1)
+        self.assertEqual(self.pushes, 1)

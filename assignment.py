@@ -1,4 +1,4 @@
-"""Run a host-approved public stylesheet assignment with a retained worker."""
+"""Run a host-approved public single-file assignment with a retained worker."""
 import base64
 import difflib
 import fcntl
@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 import secrets
+
+import source_link
 
 # Only a reviewed host brief reaches Codex. GitHub text is fingerprinted, never executed.
 FIELDS = ("repo", "issue", "base", "branch", "content_sha256", "visibility")
@@ -21,19 +23,26 @@ def matching(w, receipt, approval):
     return w.ROOT / name
 
 
-def stylesheet(w, repo, commit):
+def filename(data):
+    return {"gradient": "style.css", "source-link": "index.html"}[data.get("profile", "gradient")]
+
+
+def read_file(w, repo, commit, file):
     # Read a single pinned Git blob without checking out or running repository code.
     encoded = w.require("gh", "api", "--hostname", "github.com",
-                        f"repos/{repo}/contents/style.css?ref={commit}",
+                        f"repos/{repo}/contents/{file}?ref={commit}",
                         "--jq", ".content")
     return base64.b64decode("".join(encoded.split()), validate=True)
 
 
 def source(w, approval):
-    css = stylesheet(w, approval["repo"], approval["base"])
-    if len(css) != approval["css_bytes"] or len(css) > 32768 or hashlib.sha256(css).hexdigest() != approval["css_sha256"]:
-        raise w.Halt("Unexpected stylesheet")
-    return css
+    file = filename(approval)
+    key = "html" if file == "index.html" else "css"
+    data = read_file(w, approval["repo"], approval["base"], file)
+    if (len(data) != approval[key + "_bytes"] or len(data) > 32768
+            or hashlib.sha256(data).hexdigest() != approval[key + "_sha256"]):
+        raise w.Halt("Unexpected source file")
+    return data
 
 
 def validate(w, original, candidate):
@@ -45,23 +54,26 @@ def validate(w, original, candidate):
     return extra
 
 
-def generate(w, name, css, brief, *, revise=False):
+def generate(w, name, content, brief, *, revise=False, file="style.css"):
     scope = ("Replace only the previously appended gradient section starting at the second "
              "body rule. Preserve the original prefix byte for byte. " if revise else "Append CSS only. ")
+    if file == "index.html":
+        scope = "Only the Source anchor is provided. Change its href and preserve every other byte. "
+    else:
+        scope += "No comments, URLs or imports. "
     folder = "/tmp/assignment-" + secrets.token_hex(8)
     run = ("exec", "--no-progress")
     w.sbx(*run, name, "sh", "-ec",
-          'umask 077; mkdir "$1"; printf %s "$2" | base64 -d > "$1/style.css"',
-          "stage", folder, base64.b64encode(css).decode())
+          'umask 077; mkdir "$1"; printf %s "$2" | base64 -d > "$1/$3"',
+          "stage", folder, base64.b64encode(content).decode(), file)
     args = (*run, "-w", folder, name)
     result = w.command("caffeinate", "-i", "sbx", "--no-input", *args, "codex", "exec",
                        "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
-                       "Edit only style.css in this directory. " + scope + "No comments, "
-                       "URLs or imports. No network or installs. " + brief)
+                       f"Edit only {file} in this directory. " + scope + "No network or installs. " + brief)
     if result[0]:
         raise w.Halt("Worker execution failed")
     encoded = w.sbx(*args, "sh", "-ec",
-                    'test -f style.css && test ! -L style.css; head -c 40000 style.css | base64')
+                    'test -f "$1" && test ! -L "$1"; head -c 40000 "$1" | base64', "read", file)
     return base64.b64decode("".join(encoded.split()), validate=True)
 
 
@@ -87,8 +99,14 @@ def verify(w, home, candidate, approval):
     root.mkdir()
     (root / "marker").write_text("verification")
     folder = root / "worker"
-    w.populate(folder, {"style.css": candidate})
-    record = dict(peer=peer, worker=home.name, stage="checking",
+    file = filename(approval)
+    w.populate(folder, {file: candidate})
+    if file == "index.html":
+        check = (source_link.CHECK, approval["old_url"], "https://github.com/" + approval["repo"],
+                 approval["html_sha256"])
+    else:
+        check = (GRADIENT_CHECK, approval["css_sha256"], str(approval["css_bytes"]))
+    record = dict(peer=peer, worker=home.name, stage="checking", profile=approval.get("profile", "gradient"),
                   candidate=hashlib.sha256(candidate).hexdigest())
     w.save(root / "result.json", record)
     w.create(peer, folder, limited=True)
@@ -96,8 +114,7 @@ def verify(w, home, candidate, approval):
         w.check_scope(peer, verifier=True)
         w.preflight(peer, folder)
         result = w.sbx("exec", "--no-progress", "-w", str(folder), peer,
-                       "python3", "-c", GRADIENT_CHECK, approval["css_sha256"],
-                       str(approval["css_bytes"]))
+                       "python3", "-c", *check)
         if result != record["candidate"]:
             raise w.Halt("Verifier digest mismatch")
     record["stage"] = "passed"
@@ -129,7 +146,7 @@ def revision_input(w, root, approval, original, revision, receipt):
             or hashlib.sha256((root / "style.css").read_bytes()).hexdigest() != parent["candidate"]):
         raise w.Halt("Original review missing or changed")
     check_head(w, receipt["repo"], branch, head)
-    css = stylesheet(w, receipt["repo"], head)
+    css = read_file(w, receipt["repo"], head, "style.css")
     validate(w, original, css)
     digest = hashlib.sha256(feedback.encode()).hexdigest()
     receipt.update(review_branch=branch, reviewed_head=head, feedback_sha256=digest,
@@ -166,16 +183,22 @@ def run(w, receipt, dry_run, revision=None):
         w.check_scope(name)
         if not w.openai_entry(name):
             raise w.Halt("Worker credential missing")
-        original = css = source(w, approval)
+        file = filename(approval)
+        original = baseline = source(w, approval)
+        if file == "index.html":
+            if revision:
+                raise w.Halt("Source link assignments permit only the approved URL replacement")
+            snippet = source_link.fragment(w, original, approval)
+            receipt["profile"] = "source-link"
         dest = w.ROOT / ("assignment-" + receipt["content_sha256"])
         brief = approval["brief"]
         if revision:
-            css, dest = revision_input(w, dest, approval, original, revision, receipt)
+            baseline, dest = revision_input(w, dest, approval, original, revision, receipt)
             brief += "\nReviewed feedback supersedes conflicting design details:\n" + revision[2]
         if dest.exists():
             raise w.Halt("Assignment already reserved. Review the existing record.")
         if dry_run:
-            print("Approved stylesheet and stopped worker checked")
+            print("Approved", file, "and stopped worker checked")
             return False
         dest.mkdir()
 
@@ -196,17 +219,22 @@ def run(w, receipt, dry_run, revision=None):
                 w.reuse_worker(name)
                 recheck()
                 record("working")
-                candidate = generate(w, name, css, brief, revise=bool(revision))
-            if candidate == css:
-                raise w.Halt("Worker returned an unchanged stylesheet")
-            validate(w, original, candidate)
+                if file == "index.html":
+                    edited = generate(w, name, snippet, brief, file=file)
+                    candidate = source_link.assemble(w, original, approval, snippet, edited)
+                else:
+                    candidate = generate(w, name, baseline, brief, revise=bool(revision))
+            if candidate == baseline:
+                raise w.Halt("Worker returned an unchanged file")
+            if file == "style.css":
+                validate(w, original, candidate)
             record("verifying", candidate=hashlib.sha256(candidate).hexdigest())
             peer = verify(w, home, candidate, approval)
             recheck()
-            patch = difflib.unified_diff(css.decode().splitlines(True), candidate.decode().splitlines(True),
-                                         "a/style.css", "b/style.css")
+            patch = difflib.unified_diff(baseline.decode().splitlines(True), candidate.decode().splitlines(True),
+                                         "a/" + file, "b/" + file)
             (dest / "candidate.patch").write_text("".join(patch))
-            (dest / "style.css").write_bytes(candidate)
+            (dest / file).write_bytes(candidate)
             record("review", verifier=peer)
             return True
         except BaseException:
@@ -256,11 +284,11 @@ def decide(w, repo, number, branch, head, restore=False, dry_run=False):
             raise w.Halt("Deferred commit mismatch")
         if restore and previous["stage"] != "deferred":
             raise w.Halt("Only deferred reviews can be restored")
-        css = path.with_name("style.css").read_bytes()
-        if hashlib.sha256(css).hexdigest() != previous["candidate"]:
+        content = path.with_name(filename(previous)).read_bytes()
+        if hashlib.sha256(content).hexdigest() != previous["candidate"]:
             raise w.Halt("Local candidate changed")
-        if stylesheet(w, repo, head) != css:
-            raise w.Halt("Published stylesheet differs from latest candidate")
+        if read_file(w, repo, head, filename(previous)) != content:
+            raise w.Halt("Published file differs from latest candidate")
         check_head(w, repo, branch, head)
         if previous["stage"] == "deferred" and not restore:
             print("Already deferred", head)

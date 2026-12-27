@@ -1,4 +1,4 @@
-"""Host-only publication of a reviewed stylesheet commit to a preview branch."""
+"""Host-only publication of a reviewed single-file commit to a preview branch."""
 import fcntl
 import hashlib
 import json
@@ -12,17 +12,19 @@ def evidence(w, path, data):
     if not re.fullmatch("peer-[0-9a-f]{12}", verifier):
         raise w.Halt("Invalid verifier identity")
     proof = json.loads((w.ROOT / data["worker"] / verifier / "result.json").read_text())
-    css = path.with_name("style.css").read_bytes()
-    digest = hashlib.sha256(css).hexdigest()
+    content = path.with_name(assignment.filename(data)).read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
     if (proof["stage"] != "passed" or proof["peer"] != verifier
             or proof["worker"] != data["worker"] or proof["candidate"] != digest
+            or proof.get("profile", "gradient") != data.get("profile", "gradient")
             or digest != data["candidate"]):
         raise w.Halt("Candidate and verifier evidence disagree")
-    return css
+    return content
 
 
-def check_checkout(w, git, data, branch, head, css):
+def check_checkout(w, git, data, branch, head, content):
     repo = data["repo"]
+    file = assignment.filename(data)
     urls = {f"git@github.com:{repo}", f"https://github.com/{repo}"}
     destination = git("remote", "get-url", "--push", "--all", "origin")
     if destination.removesuffix(".git") not in urls:
@@ -37,13 +39,13 @@ def check_checkout(w, git, data, branch, head, css):
     git("merge-base", "--is-ancestor", data["base"], head)
     for start in {parent, data["base"]}:
         delta = git("diff-tree", "--no-commit-id", "--raw", "-r", "--no-renames", start, head)
-        if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M\tstyle\.css", delta):
-            raise w.Halt("Only a regular style.css modification can be published")
+        if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M\t" + re.escape(file), delta):
+            raise w.Halt(f"Only a regular {file} modification can be published")
     git("diff", "--check", data["base"], head)
     # Compare raw blob identities without decoding or stripping trailing whitespace.
-    blob = hashlib.sha1(b"blob %d\0" % len(css) + css).hexdigest()
-    if git("rev-parse", head + ":style.css") != blob:
-        raise w.Halt("Commit does not contain the verified stylesheet")
+    blob = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+    if git("rev-parse", head + ":" + file) != blob:
+        raise w.Halt("Commit does not contain the verified file")
     return destination
 
 
@@ -86,14 +88,14 @@ def run(w, args):
             raise w.Halt("Deferred reviews cannot be published")
         if branch == data["branch"] or data.get("review_branch", branch) != branch:
             raise w.Halt("Preview branch mismatch")
-        css = evidence(w, path, data)
+        content = evidence(w, path, data)
         current = w.check_assignment(repo, number)
         assignment.matching(w, current, data)
 
         def git(*cmd):
             return w.require("git", "-C", str(args.checkout.resolve()), *cmd)
 
-        destination = check_checkout(w, git, data, branch, head, css)
+        destination = check_checkout(w, git, data, branch, head, content)
         ref = "refs/heads/" + branch
         receipt = path.with_name("publication.json")
         if receipt.exists():
