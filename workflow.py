@@ -345,6 +345,17 @@ def trial(path, state):
         raise
 
 
+def resolve_repo(repo):
+    if "/" in repo:
+        return repo
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or ".." in repo or repo == "." or repo.startswith("-"):
+        raise RuntimeError("Expected REPO or OWNER/REPO")
+    login = require("gh", "api", "--hostname", "github.com", "user", "--jq", ".login // empty")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", login):
+        raise Halt("Cannot determine the GitHub account. Specify OWNER/REPO.")
+    return f"{login}/{repo}"
+
+
 def repository_data(repo, number=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) or ".." in repo:
         raise RuntimeError("Expected owner/repo")
@@ -712,10 +723,10 @@ def main():
     browser = sub.add_parser("browser", help="Check Pilot 1 browser results offline")
     browser.add_argument("results", type=Path)
     configure = sub.add_parser("configure", help="Approve a repository default without assigning an issue")
-    configure.add_argument("repo")
+    configure.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment = sub.add_parser("assign", help="Guide preparation and approval, verify, push and open a draft PR",
                                 allow_abbrev=False)
-    assignment.add_argument("repo")
+    assignment.add_argument("repo", help="REPO under the active github.com account or explicit OWNER/REPO")
     assignment.add_argument("number", type=int, nargs="?")
     mode = assignment.add_mutually_exclusive_group()
     mode.add_argument("--configure-default", action="store_true",
@@ -753,6 +764,8 @@ def main():
     args = parser.parse_args()
     if args.action == "assign" and args.number is None and not args.configure_default:
         assignment.error("an issue number is required for assignment")
+    if args.action in ("assign", "configure"):
+        args.repo = resolve_repo(args.repo)
     if args.action == "auth":
         return host_auth(args.operation)
     ROOT.mkdir(mode=0o700, exist_ok=True)

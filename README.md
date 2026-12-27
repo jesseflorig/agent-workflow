@@ -29,6 +29,8 @@ Use `./agent list` to see repository, role, status and sandbox ID grouped by tri
 
 Live assignments require a successful scoped trial and an authenticated GitHub CLI. Publication expects a trusted sibling checkout named after the repository, a GitHub noreply email configured in the controller and Vercel previews.
 
+For `assign` and `configure`, you can use just `REPO` for the active GitHub CLI account on github.com. For example, `./agent assign my-site 7` uses that account as the owner. Use `OWNER/REPO` for organizations or another account.
+
 **Set up a repository once.** Run the following command in a terminal, review the target file and verifier at the displayed commit, then type `approve` to save the default. Setup leaves the issue untouched.
 
 ```sh

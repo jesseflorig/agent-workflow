@@ -596,6 +596,22 @@ class Trials(unittest.TestCase):
                                updatedAt='2026-12-26T00:00:00Z', assignees=dict(totalCount=0),
                                closedByPullRequestsReferences=dict(totalCount=0)))
 
+    def test_assign_uses_active_github_login(self):
+        response = json.dumps(dict(data=dict(repository=self.issue_data())))
+        with patch.object(w, "require", side_effect=["example", response]) as api:
+            self.cli("assign", "site", "2", "--dry-run")
+        self.assertEqual(api.call_args_list[0].args[:5], ("gh", "api", "--hostname", "github.com", "user"))
+        self.assertIn("owner=example", api.call_args.args)
+        preview, = self.root.glob("assignment-preview-*.json")
+        self.assertEqual(json.loads(preview.read_text())["repo"], "example/site")
+
+    def test_repo_shorthand_requires_valid_login(self):
+        with patch.object(w, "require", return_value="") as api:
+            with self.assertRaises(w.Halt):
+                self.cli("assign", "site", "2", "--dry-run")
+            api.assert_called_once()
+        self.assertFalse(self.calls)
+
     def test_assign_host_only(self):
         data = self.issue_data()
         with patch.object(w, 'require', return_value=json.dumps(dict(data=dict(repository=data)))) as call:
